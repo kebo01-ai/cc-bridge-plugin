@@ -81,6 +81,33 @@ CLAUDE_PROMPT_MARKERS = (
     "trust this folder",
     "Yes, I trust",
 )
+# Antigravity CLI (`agy`) markers. The workbench board reads @cc_state written by
+# ~/.gemini/config/hooks.json; these scraped markers only back the CLI/MCP fallback.
+AGY_BUSY_MARKERS = (
+    "esc to cancel",
+    "Running command...",
+    "○ Running (",
+    "Generating",
+    "Thinking...",
+)
+AGY_READY_MARKERS = (
+    "shift+tab to cycle",
+    "auto · ",
+    "accept-edits · ",
+    "plan · ",
+    "default · ",
+)
+AGY_PROMPT_MARKERS = (
+    "Sign in",
+    "Google OAuth",
+    "authorization code",
+    "Other sign-in options",
+    "trust this folder",
+    "Trust workspace",
+    "Do you trust",
+)
+DEFAULT_AGY_PROXY = "http://agent.baidu.com:8891"
+DEFAULT_AGY_NO_PROXY = "10.0.0.0/8,127.0.0.1,localhost,*.baidu-int.com,*.baidu.com"
 
 # Per-agent launch + detection spec. `kind` selects which binary/flags to start and which
 # marker sets to scrape. Binaries are env-overridable so a node can point at a non-PATH
@@ -116,6 +143,23 @@ AGENT_KINDS = {
         # source/logs. See _resolve_env_prefix.
         "inject_env": "OPENAI_API_KEY",
         "key_vars": ("CODEX_API_KEY", "ANTHROPIC_API_KEY"),
+    },
+    "antigravity": {
+        "bin": os.environ.get("CC_AGY_BIN", "agy"),
+        # Inline rendering is default in agy (altScreenMode=default); skip-permissions matches
+        # claude/codex unattended posture on worker panes.
+        "args": ["--dangerously-skip-permissions"],
+        "env": "",
+        "proc": "agy",
+        "busy": AGY_BUSY_MARKERS,
+        "ready": AGY_READY_MARKERS,
+        "prompts": AGY_PROMPT_MARKERS,
+        "prompt_key": None,       # OAuth/trust menu → do NOT blind-Enter; surface it instead
+        # Antigravity needs an outbound HTTP(S) proxy at launch; keep internal cluster CIDRs and
+        # Baidu internal domains in NO_PROXY so local MCP/Ray/services stay direct.
+        "proxy_env": True,
+        "proxy_vars": ("AGY_PROXY", "CC_AGY_PROXY"),
+        "default_proxy": DEFAULT_AGY_PROXY,
     },
 }
 DEFAULT_KIND = "claude"
@@ -181,23 +225,31 @@ def _resolve_env_prefix(kind: str) -> str:
 
     Claude → the static `env` (IS_SANDBOX=1). Codex → the static `env` plus its API key injected
     as `OPENAI_API_KEY=…`, so codex has the key regardless of shell dotfiles (the tmux pane may
-    not source ~/.bashrc). The key is resolved from `CC_CODEX_API_KEY` (direct, for callers that
-    inject it) else loop's `config/envs` (CODEX_API_KEY, then ANTHROPIC_API_KEY — same precedence
-    as config_codex.sh). The VALUE never appears in this source, logs, or comments — only its
-    env-var name and the config/envs path. No key found → a HARD error naming config/envs and the
-    vars, so we never start a session doomed to 401. Raises ValueError on that failure."""
+    not source ~/.bashrc). Antigravity → injects `http_proxy`/`https_proxy` (plus uppercase forms
+    and cluster `NO_PROXY`) so `agy` reaches Google endpoints through the corporate proxy while
+    internal cluster traffic stays direct. Raises ValueError if a required API key is missing."""
     spec = _kind_spec(kind)
-    base = spec.get("env", "")
+    prefix = spec.get("env", "")
+    envs = _config_envs_path()
+    if spec.get("proxy_env"):
+        proxy = (os.environ.get("CC_AGY_PROXY") or os.environ.get("AGY_PROXY")
+                 or _read_envs_var(envs, spec.get("proxy_vars", ()))
+                 or spec.get("default_proxy", ""))
+        if proxy:
+            q_proxy = shlex.quote(proxy)
+            q_no = shlex.quote(DEFAULT_AGY_NO_PROXY)
+            prefix += (f"http_proxy={q_proxy} https_proxy={q_proxy} "
+                       f"HTTP_PROXY={q_proxy} HTTPS_PROXY={q_proxy} "
+                       f"no_proxy={q_no} NO_PROXY={q_no} ")
     inject = spec.get("inject_env")
     if not inject:
-        return base
-    envs = _config_envs_path()
+        return prefix
     val = os.environ.get("CC_CODEX_API_KEY") or _read_envs_var(envs, spec.get("key_vars", ()))
     if not val:
         raise ValueError(
             f"{kind}: no API key for {inject} — set one of "
             f"{', '.join(spec.get('key_vars', ()))} in {envs} (or export CC_CODEX_API_KEY)")
-    return f"{base}{inject}={shlex.quote(val)} "
+    return f"{prefix}{inject}={shlex.quote(val)} "
 
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07|\x1b[()][AB012]")
@@ -785,7 +837,8 @@ def _get_session_summary(run, name: str) -> str:
         chrome_markers = (
             "───", "───", "━━━", "bypass permissions",
             "new task?", "/clear to save", "shift+tab",
-            "← for agents", "⏵⏵",
+            "← for agents", "⏵⏵", "esc to cancel",
+            "Press up to edit queued messages",
         )
 
         # Walk backwards to find substantive content
@@ -828,7 +881,8 @@ def _live_node_ips_or_none() -> set | None:
 
 MAX_OUTPUT_CHARS = int(os.environ.get("CC_MAX_OUTPUT_CHARS", "20000"))
 CHROME_MARKERS = ("───", "━━━", "bypass permissions", "new task?", "/clear to save",
-                  "shift+tab", "← for agents", "⏵⏵")
+                  "shift+tab", "← for agents", "⏵⏵", "esc to cancel",
+                  "Press up to edit queued messages")
 
 
 def _capture_ip(node_ip: str, name: str, lines: int = 120) -> str:
