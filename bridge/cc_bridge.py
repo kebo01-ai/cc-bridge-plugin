@@ -15,15 +15,18 @@ Usage (from Head, via loop .venv):
 import argparse
 import contextlib
 import fcntl
+import http.client
 import json
 import os
 import re
 import shlex
+import socket
 import sys
 import threading
 import time
+import urllib.parse
 
-import ray
+ray = None  # Lazy-imported in _ensure_ray() only when falling back to legacy Ray nodes.
 
 TMUX_PREFIX = os.environ.get("CC_BRIDGE_PREFIX", "cc-")
 # CC busy markers: session is busy when any of these appear in pane output.
@@ -368,18 +371,165 @@ def _get_registered_nodes() -> list[str]:
     return list({v["node_ip"] for v in registry.values()})
 
 
+# ---------------------------------------------------------------------------
+# loopd fast-path transport (Unix socket or HTTP, zero Ray dependency)
+# ---------------------------------------------------------------------------
+
+
+VALID_BACKENDS = ("auto", "ray", "loopd")
+_POLICY_BACKEND: str = ""  # Optional runtime override set by ccops hot-reloadable policy()
+
+
+def set_default_backend(mode: str) -> None:
+    """Allow ccops to sync its hot-reloaded `dispatch-allowlist.json` `cc.backend` setting."""
+    global _POLICY_BACKEND
+    m = (mode or "").strip().lower()
+    _POLICY_BACKEND = m if m in VALID_BACKENDS else ""
+
+
+def resolve_backend() -> str:
+    """Active dual-communication backend: `auto` (loopd->ray), `ray`, or `loopd`."""
+    for raw in (os.environ.get("CC_BACKEND"), os.environ.get("LOOP_BACKEND"), _POLICY_BACKEND):
+        cand = (raw or "").strip().lower()
+        if cand in VALID_BACKENDS:
+            return cand
+    if os.environ.get("LOOP_FORCE_RAY") == "1":
+        return "ray"
+    if os.environ.get("LOOP_DISABLE_RAY") == "1":
+        return "loopd"
+    return "auto"
+
+
+class _LoopdUnixConn(http.client.HTTPConnection):
+    def __init__(self, sock_path: str, timeout: float = 10.0):
+        super().__init__("localhost", timeout=timeout)
+        self._sock_path = sock_path
+
+    def connect(self) -> None:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(self.timeout)
+        s.connect(self._sock_path)
+        self.sock = s
+
+
+def loopd_endpoint() -> tuple[str, str, int, bool, str]:
+    """Return (sock_path, host, port, tls, token) for loopd, or all-empty if unconfigured/disabled."""
+    if resolve_backend() == "ray":
+        return ("", "", 0, False, "")
+    loop_dir = os.environ.get("LOOP_HOME", "").strip() or os.path.expanduser("~/.loop")
+    tok = os.environ.get("LOOP_TOKEN", "").strip()
+    if not tok:
+        tok_path = os.environ.get("LOOP_TOKEN_FILE", "").strip() or os.path.join(loop_dir, "loopd.token")
+        try:
+            with open(tok_path, encoding="utf-8") as f:
+                tok = f.read().strip()
+        except OSError:
+            tok = ""
+
+    explicit_srv = os.environ.get("LOOP_SERVER", "").strip()
+    sock_path = os.environ.get("LOOPD_SOCK", "").strip() or os.path.join(loop_dir, "loopd.sock")
+    if not explicit_srv and sock_path and os.path.exists(sock_path):
+        return (sock_path, "", 0, False, tok)
+
+    srv = explicit_srv
+    if not srv:
+        try:
+            with open(os.path.join(loop_dir, "loopd.url"), encoding="utf-8") as f:
+                srv = f.read().strip()
+        except OSError:
+            srv = ""
+    if not srv:
+        return ("", "", 0, False, "")
+    if "://" not in srv:
+        srv = "http://" + srv
+    parsed = urllib.parse.urlparse(srv)
+    if not parsed.hostname:
+        return ("", "", 0, False, "")
+    tls = parsed.scheme in ("https", "wss")
+    port = parsed.port or (443 if tls else 8680)
+    return ("", parsed.hostname, port, tls, tok)
+
+
+def _loopd_request(method: str, path: str, body: dict | None = None, timeout: float = 10.0) -> tuple[int, dict] | None:
+    """Send one JSON request to loopd. Returns (status_code, parsed_json) or None if loopd unreachable."""
+    sock_path, host, port, tls, tok = loopd_endpoint()
+    if not sock_path and not host:
+        return None
+    payload = json.dumps(body).encode("utf-8") if body is not None else None
+    hdrs: dict[str, str] = {}
+    if tok:
+        hdrs["Authorization"] = f"Bearer {tok}"
+    if payload is not None:
+        hdrs["Content-Type"] = "application/json"
+    conn = (
+        _LoopdUnixConn(sock_path, timeout=timeout)
+        if sock_path
+        else (http.client.HTTPSConnection(host, port, timeout=timeout) if tls else http.client.HTTPConnection(host, port, timeout=timeout))
+    )
+    try:
+        conn.request(method, path, body=payload, headers=hdrs)
+        resp = conn.getresponse()
+        raw = resp.read()
+    except OSError:
+        return None
+    finally:
+        conn.close()
+    try:
+        data = json.loads(raw.decode("utf-8", errors="replace")) if raw else {}
+    except json.JSONDecodeError:
+        data = {"error": raw.decode("utf-8", errors="replace").strip()}
+    return (resp.status, data)
+
+
+def loopd_nodes(primary_only: bool = False) -> list[dict] | None:
+    path = "/api/v1/nodes?primary=1" if primary_only else "/api/v1/nodes"
+    ans = _loopd_request("GET", path, timeout=3.0)
+    if ans is None or ans[0] != 200:
+        return None
+    nodes = ans[1].get("nodes")
+    return nodes if isinstance(nodes, list) else []
+
+
+_loopd_endpoint = loopd_endpoint
+_loopd_nodes = loopd_nodes
+
+
+def _loopd_exec(node_ip: str, cmd: str, timeout: int = 30) -> dict | None:
+    """Execute `cmd` on `node_ip` via loopd. Returns {stdout, stderr, returncode} or None to fall back to Ray."""
+    ans = _loopd_request(
+        "POST",
+        "/api/v1/exec",
+        body={"target": node_ip, "cmd": cmd, "timeout_sec": int(timeout), "stream": False},
+        timeout=max(10.0, float(timeout) + 10.0),
+    )
+    if ans is None:
+        return None
+    code, data = ans
+    if code == 404:
+        return None  # Target node is not on loopd yet -> fall back to Ray
+    if code != 200:
+        raise RuntimeError(f"loopd exec on {node_ip} failed (HTTP {code}): {data.get('error') or data}")
+    return {
+        "stdout": data.get("stdout") or "",
+        "stderr": data.get("stderr") or "",
+        "returncode": int(data.get("returncode", 0)),
+    }
+
+
 _ray_ready = False
 _ray_lock = threading.Lock()
 
 
 def _ensure_ray():
-    """Connect to Ray once, on first use. Library callers (workbench probe child, CLI,
-    MCP) need not pre-init. The internal cluster's GCS connection breaks through an HTTP
-    proxy, so strip proxy env first (mirrors the RSI bridge)."""
-    global _ray_ready
-    if _ray_ready and ray.is_initialized():
+    """Connect to Ray lazily, ONLY when falling back to a legacy non-loopd node."""
+    global _ray_ready, ray
+    if ray is not None and _ray_ready and ray.is_initialized():
         return
     with _ray_lock:
+        if ray is None:
+            import ray as _ray_pkg
+
+            ray = _ray_pkg
         if ray.is_initialized():
             _ray_ready = True
             return
@@ -392,7 +542,7 @@ def _ensure_ray():
         _ray_ready = True
 
 
-def _run_fn(node_ip: str):
+def _ray_run_fn(node_ip: str):
     node_ip = _validate_ip(node_ip)
     _ensure_ray()
 
@@ -406,6 +556,56 @@ def _run_fn(node_ip: str):
         return {"stdout": r.stdout, "stderr": r.stderr, "returncode": r.returncode}
 
     return run_on_node
+
+
+class _DualStackRunner:
+    """Dual-backend runner pinned to `node_ip` supporting `auto` (loopd->ray), `ray`, and `loopd`."""
+
+    def __init__(self, node_ip: str):
+        self.node_ip = _validate_ip(node_ip)
+        self._ray_fn = None
+
+    def _exec_ray(self, cmd: str, timeout: int) -> dict:
+        _ensure_ray()
+        if self._ray_fn is None:
+            self._ray_fn = _ray_run_fn(self.node_ip)
+        return ray.get(self._ray_fn.remote(cmd, timeout), timeout=timeout + 15)
+
+    def exec(self, cmd: str, timeout: int = 30) -> dict:
+        mode = resolve_backend()
+        if mode == "ray":
+            return self._exec_ray(cmd, timeout)
+        if mode == "loopd":
+            res = _loopd_exec(self.node_ip, cmd, timeout=timeout)
+            if res is None:
+                raise ConnectionError(f"node {self.node_ip} is not connected to loopd (backend=loopd)")
+            return res
+
+        # Default `auto`: loopd fast-path first -> automatic Ray fallback on ANY transport error
+        try:
+            res = _loopd_exec(self.node_ip, cmd, timeout=timeout)
+            if res is not None:
+                return res
+        except Exception as exc:
+            print(f"[cc_bridge] loopd exec fallback to Ray on {self.node_ip}: {exc!r}",
+                  file=sys.stderr, flush=True)
+        return self._exec_ray(cmd, timeout)
+
+    def remote(self, cmd: str, timeout: int = 30):
+        if self._ray_fn is None:
+            self._ray_fn = _ray_run_fn(self.node_ip)
+        return self._ray_fn.remote(cmd, timeout)
+
+
+def _run_fn(node_ip: str) -> _DualStackRunner:
+    return _DualStackRunner(node_ip)
+
+
+def _invoke(run, cmd: str, timeout: int = 15) -> dict:
+    if hasattr(run, "exec"):
+        return run.exec(cmd, timeout=timeout)
+    _ensure_ray()
+    return ray.get(run.remote(cmd, timeout), timeout=timeout + 10)
 
 
 def _norm_name(name: str) -> str:
@@ -425,15 +625,12 @@ def _clean(text: str) -> str:
 
 
 def _has_session(run, name: str) -> bool:
-    r = ray.get(
-        run.remote(f"tmux has-session -t {name} 2>/dev/null && echo YES || echo NO"),
-        timeout=15,
-    )
+    r = _invoke(run, f"tmux has-session -t {name} 2>/dev/null && echo YES || echo NO", timeout=15)
     return "YES" in r["stdout"]
 
 
 def _capture(run, name: str, lines: int = 120) -> str:
-    r = ray.get(run.remote(f"tmux capture-pane -t {name} -p -S -{lines}"), timeout=15)
+    r = _invoke(run, f"tmux capture-pane -t {name} -p -S -{lines}", timeout=15)
     return r["stdout"]
 
 
@@ -446,7 +643,7 @@ def _state_option(run, name: str) -> str:
     option (UserPromptSubmit->busy, Stop->idle). Empty when the session has no hooks
     installed or hasn't run a turn yet — callers then fall back to pane scraping."""
     try:
-        r = ray.get(run.remote(f"tmux show-option -qv -t {name} @cc_state"), timeout=10)
+        r = _invoke(run, f"tmux show-option -qv -t {name} @cc_state", timeout=10)
         return (r.get("stdout") or "").strip()
     except Exception:
         return ""
@@ -508,10 +705,10 @@ def session_lock(node_ip: str, name: str) -> threading.RLock:
 def _send_keys_unlocked(run, name: str, literal: str = None, key: str = None):
     """Raw send — caller must already hold session_lock(node_ip, name)."""
     if key:
-        ray.get(run.remote(f"tmux send-keys -t {name} {validate_key(key)}"), timeout=15)
+        _invoke(run, f"tmux send-keys -t {name} {validate_key(key)}", timeout=15)
     else:
         escaped = literal.replace("'", "'\\''")
-        ray.get(run.remote(f"tmux send-keys -t {name} '{escaped}'"), timeout=15)
+        _invoke(run, f"tmux send-keys -t {name} '{escaped}'", timeout=15)
 
 
 def _send_keys(run, name: str, literal: str = None, key: str = None):
@@ -579,7 +776,7 @@ def cc_start(node_ip: str, name: str = None, cwd: str = "~", role: str = "",
 
         q_cwd = quote_path(resolve_cwd)
         cmd = _launch_cmd(kind, name, q_cwd, bin_override=claude_path, env_prefix=env_prefix)
-        r = ray.get(run.remote(cmd, timeout=20), timeout=25)
+        r = _invoke(run, cmd, timeout=20)
         if "OK" not in r["stdout"]:
             return {"ok": False, "error": r["stderr"] or r["stdout"], "name": name}
 
@@ -695,11 +892,10 @@ def cc_status(node_ip: str, name: str) -> dict:
         return {"ok": True, "name": name, "kind": kind, "tmux": False, "claude": False, "state": "dead"}
 
     # 2. agent process alive inside that tmux? (proc name depends on kind: claude / codex)
-    r = ray.get(
-        run.remote(
-            f"tmux list-panes -t {name} -F '#{{pane_pid}}' | head -1 | "
-            f"xargs -I{{}} sh -c 'pgrep -P {{}} -a 2>/dev/null | grep -q {shlex.quote(proc)} && echo ALIVE || echo GONE'"
-        ),
+    r = _invoke(
+        run,
+        f"tmux list-panes -t {name} -F '#{{pane_pid}}' | head -1 | "
+        f"xargs -I{{}} sh -c 'pgrep -P {{}} -a 2>/dev/null | grep -q {shlex.quote(proc)} && echo ALIVE || echo GONE'",
         timeout=15,
     )
     proc_alive = "ALIVE" in r["stdout"]
@@ -777,21 +973,17 @@ def _get_job_name_map(force: bool = False) -> dict:
 
     job_id_to_alias, ip_to_alias = _load_owner_aliases()
     out: dict = {}
-    records = None
-    try:
-        _ensure_ray()
-        reg = ray.get_actor(LOOP_REGISTRY_NAME, namespace=LOOP_NAMESPACE)
-        records = ray.get(reg.list_all.remote(), timeout=20)
-    except Exception as e:
-        print(f"[cc_bridge] job_map: registry actor unavailable ({e!r}); "
-              f"falling back to bare ray.nodes()", file=sys.stderr, flush=True)
+    mode = resolve_backend()
 
-    if isinstance(records, list):
-        for r in records:
+    def _merge_loopd() -> None:
+        ld_nodes = _loopd_nodes(primary_only=False)
+        if not ld_nodes:
+            return
+        for r in ld_nodes:
             if not isinstance(r, dict):
                 continue
             ip = r.get("node_ip") or ""
-            if not IP_RE.match(ip):
+            if not IP_RE.match(ip) or ip in out:
                 continue
             job_id = r.get("job_id") or ""
             out[ip] = {
@@ -801,25 +993,61 @@ def _get_job_name_map(force: bool = False) -> dict:
                 "user": r.get("user_name") or "",
                 "gpus": r.get("gpus") or 0,
                 "nnode": r.get("nnode") or 0,
-                "status": r.get("status") or "",
+                "cpus": r.get("cpus") or 0,
+                "status": "running" if r.get("alive", True) else (r.get("status") or ""),
             }
 
-    # Union with live Ray facts: a node that just joined may not be in the registry yet,
-    # and it should still be listable (blank job_name) rather than invisible.
-    try:
-        _ensure_ray()
-        for n in ray.nodes():
-            ip = n.get("NodeManagerAddress") or ""
-            if not n.get("Alive") or not IP_RE.match(ip):
-                continue
-            entry = out.setdefault(ip, {"job_name": "", "job_id": "",
-                                        "alias": ip_to_alias.get(ip, ""),
-                                        "user": "", "status": ""})
-            res = n.get("Resources") or {}
-            entry.setdefault("gpus", int(res.get("GPU", 0)))
-            entry["cpus"] = int(res.get("CPU", 0))
-    except Exception:
-        pass
+    def _merge_ray() -> None:
+        records = None
+        try:
+            _ensure_ray()
+            reg = ray.get_actor(LOOP_REGISTRY_NAME, namespace=LOOP_NAMESPACE)
+            records = ray.get(reg.list_all.remote(), timeout=10)
+        except Exception as e:
+            if not out:
+                print(f"[cc_bridge] job_map: registry actor unavailable ({e!r}); "
+                      f"falling back to bare ray.nodes()", file=sys.stderr, flush=True)
+
+        if isinstance(records, list):
+            for r in records:
+                if not isinstance(r, dict):
+                    continue
+                ip = r.get("node_ip") or ""
+                if not IP_RE.match(ip) or ip in out:
+                    continue
+                job_id = r.get("job_id") or ""
+                out[ip] = {
+                    "job_name": r.get("job_name") or r.get("agent_name") or "",
+                    "job_id": job_id,
+                    "alias": job_id_to_alias.get(job_id) or ip_to_alias.get(ip, ""),
+                    "user": r.get("user_name") or "",
+                    "gpus": r.get("gpus") or 0,
+                    "nnode": r.get("nnode") or 0,
+                    "status": r.get("status") or "",
+                }
+
+        try:
+            _ensure_ray()
+            for n in ray.nodes():
+                ip = n.get("NodeManagerAddress") or ""
+                if not n.get("Alive") or not IP_RE.match(ip):
+                    continue
+                entry = out.setdefault(ip, {"job_name": "", "job_id": "",
+                                            "alias": ip_to_alias.get(ip, ""),
+                                            "user": "", "status": ""})
+                res = n.get("Resources") or {}
+                entry.setdefault("gpus", int(res.get("GPU", 0)))
+                entry.setdefault("cpus", int(res.get("CPU", 0)))
+        except Exception:
+            pass
+
+    if mode == "ray":
+        _merge_ray()
+    elif mode == "loopd":
+        _merge_loopd()
+    else:
+        _merge_loopd()
+        _merge_ray()
 
     with _job_map_lock:
         _job_map_cache = (time.time(), out)
@@ -864,10 +1092,37 @@ def _get_session_summary(run, name: str) -> str:
 
 
 def _live_node_ips() -> set:
-    """IPs of Ray nodes currently alive. Raises on failure — callers must NOT treat an
-    unreadable cluster as 'everything is dead' (that once wiped the whole registry)."""
-    _ensure_ray()
-    return {n.get("NodeManagerAddress") for n in ray.nodes() if n.get("Alive")}
+    """IPs of nodes currently alive across active backend(s) (`auto`, `ray`, `loopd`)."""
+    mode = resolve_backend()
+    if mode == "ray":
+        _ensure_ray()
+        return {n.get("NodeManagerAddress") for n in ray.nodes() if n.get("Alive")}
+
+    live: set[str] = set()
+    loopd_ok = False
+    ld_nodes = _loopd_nodes(primary_only=False)
+    if ld_nodes is not None:
+        loopd_ok = True
+        for r in ld_nodes:
+            ip = r.get("node_ip") if isinstance(r, dict) else ""
+            if ip and r.get("alive", True):
+                live.add(ip)
+
+    if mode == "loopd":
+        if not loopd_ok:
+            raise ConnectionError("loopd is unreachable (backend=loopd)")
+        return live
+
+    try:
+        _ensure_ray()
+        for n in ray.nodes():
+            if n.get("Alive") and n.get("NodeManagerAddress"):
+                live.add(n["NodeManagerAddress"])
+        return live
+    except Exception:
+        if loopd_ok:
+            return live
+        raise
 
 
 def _live_node_ips_or_none() -> set | None:
@@ -994,10 +1249,9 @@ def cc_list(node_ip: str = None, with_summary: bool = True, force: bool = False)
 
 def _list_single_node(node_ip: str) -> dict:
     run = _run_fn(node_ip)
-    r = ray.get(
-        run.remote(
-            f"tmux list-sessions 2>/dev/null | grep '^{TMUX_PREFIX}' || echo NONE"
-        ),
+    r = _invoke(
+        run,
+        f"tmux list-sessions 2>/dev/null | grep '^{TMUX_PREFIX}' || echo NONE",
         timeout=15,
     )
     if "NONE" in r["stdout"]:
@@ -1014,8 +1268,9 @@ def cc_stop(node_ip: str, name: str) -> dict:
     run = _run_fn(node_ip)
     name = _norm_name(name)
     with session_lock(node_ip, name):
-        r = ray.get(
-            run.remote(f"tmux kill-session -t {name} 2>&1 && echo OK || echo FAIL"),
+        r = _invoke(
+            run,
+            f"tmux kill-session -t {name} 2>&1 && echo OK || echo FAIL",
             timeout=15,
         )
         if "OK" in r["stdout"]:
@@ -1044,8 +1299,8 @@ def ray_mod():
 
 
 def sh(node_ip: str, cmd: str, timeout: int = 30) -> dict:
-    """Run one shell command on a node via Ray; returns {stdout,stderr,returncode}."""
-    return ray.get(_run_fn(node_ip).remote(cmd, timeout), timeout=timeout + 15)
+    """Run one shell command on a node via loopd (1xRTT) or Ray fallback; returns {stdout,stderr,returncode}."""
+    return _run_fn(node_ip).exec(cmd, timeout=timeout)
 
 
 
@@ -1087,7 +1342,9 @@ def cc_cluster(force: bool = False) -> dict:
 
 
 def main():
-    p = argparse.ArgumentParser(description="CC Bridge — Claude Code on workers")
+    p = argparse.ArgumentParser(description="CC Bridge — Claude Code on workers (dual-backend: loopd + Ray)")
+    p.add_argument("--backend", choices=list(VALID_BACKENDS), default=None,
+                   help="Transport backend override: auto (loopd->ray), ray, loopd")
     sub = p.add_subparsers(dest="action", required=True)
 
     s = sub.add_parser("start")
@@ -1126,7 +1383,8 @@ def main():
     s.add_argument("session_name")
 
     args = p.parse_args()
-    ray.init("auto", ignore_reinit_error=True)
+    if args.backend:
+        os.environ["LOOP_BACKEND"] = args.backend
 
     if args.action == "start":
         out = cc_start(args.node_ip, cwd=args.cwd, name=args.name,

@@ -34,20 +34,14 @@ CONFIG = {"token": None, "ray_address": "auto", "use_ray": True, "allowed_hosts"
 
 @contextlib.asynccontextmanager
 async def lifespan(_server: "MCPServer"):
-    """Init Ray once at startup (bridge tools need it); mailbox tools don't.
-
-    A Ray failure degrades to mailbox-only instead of taking the server down.
+    """Prefer zero-Ray loopd transport; Ray initializes lazily in cc_bridge only if a
+    legacy non-loopd node is targeted (keeping mailbox immune to Ray GCS SIGABRT).
     """
-    if CONFIG["use_ray"]:
-        try:
-            import ray
-
-            if not ray.is_initialized():
-                ray.init(address=CONFIG["ray_address"], ignore_reinit_error=True)
-            print("[cc-mcp] Ray connected; bridge tools live", flush=True)
-        except Exception as e:
-            print(f"[cc-mcp] WARNING: Ray init failed ({e!r}); bridge tools disabled, mailbox still up",
-                  flush=True)
+    if CONFIG["use_ray"] and CONFIG["ray_address"] and CONFIG["ray_address"] != "auto":
+        os.environ.setdefault("RAY_ADDRESS", CONFIG["ray_address"])
+    elif not CONFIG["use_ray"]:
+        os.environ["LOOP_DISABLE_RAY"] = "1"
+    print("[cc-mcp] bridge (loopd-first + lazy Ray fallback) and mailbox live", flush=True)
     yield
 
 
