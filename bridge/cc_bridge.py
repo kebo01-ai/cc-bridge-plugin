@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""CC Bridge — manage Claude Code sessions on worker nodes via tmux.
+"""CC Bridge — manage Claude Code / Codex / Antigravity sessions on worker nodes via tmux.
 
-Architecture:  你(如流) -> kebo02(透传) -> Ray remote -> worker tmux -> claude
+Architecture:  你(如流 / Workbench / MCP) -> kebo02(loopd) -> loop-agent -> worker tmux -> agent
 
 Usage (from Head, via loop .venv):
     .venv/bin/python3 .claude/skills/cc-bridge/cc_bridge.py start <node_ip> [--cwd /path] [--name session]
@@ -25,8 +25,6 @@ import sys
 import threading
 import time
 import urllib.parse
-
-ray = None  # Lazy-imported in _ensure_ray() only when falling back to legacy Ray nodes.
 
 TMUX_PREFIX = os.environ.get("CC_BRIDGE_PREFIX", "cc-")
 # CC busy markers: session is busy when any of these appear in pane output.
@@ -372,32 +370,8 @@ def _get_registered_nodes() -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# loopd fast-path transport (Unix socket or HTTP, zero Ray dependency)
+# loopd transport (Unix socket or HTTP, zero external dependency)
 # ---------------------------------------------------------------------------
-
-
-VALID_BACKENDS = ("auto", "ray", "loopd")
-_POLICY_BACKEND: str = ""  # Optional runtime override set by ccops hot-reloadable policy()
-
-
-def set_default_backend(mode: str) -> None:
-    """Allow ccops to sync its hot-reloaded `dispatch-allowlist.json` `cc.backend` setting."""
-    global _POLICY_BACKEND
-    m = (mode or "").strip().lower()
-    _POLICY_BACKEND = m if m in VALID_BACKENDS else ""
-
-
-def resolve_backend() -> str:
-    """Active dual-communication backend: `auto` (loopd->ray), `ray`, or `loopd`."""
-    for raw in (os.environ.get("CC_BACKEND"), os.environ.get("LOOP_BACKEND"), _POLICY_BACKEND):
-        cand = (raw or "").strip().lower()
-        if cand in VALID_BACKENDS:
-            return cand
-    if os.environ.get("LOOP_FORCE_RAY") == "1":
-        return "ray"
-    if os.environ.get("LOOP_DISABLE_RAY") == "1":
-        return "loopd"
-    return "auto"
 
 
 class _LoopdUnixConn(http.client.HTTPConnection):
@@ -413,9 +387,7 @@ class _LoopdUnixConn(http.client.HTTPConnection):
 
 
 def loopd_endpoint() -> tuple[str, str, int, bool, str]:
-    """Return (sock_path, host, port, tls, token) for loopd, or all-empty if unconfigured/disabled."""
-    if resolve_backend() == "ray":
-        return ("", "", 0, False, "")
+    """Return (sock_path, host, port, tls, token) for loopd, or all-empty if unconfigured."""
     loop_dir = os.environ.get("LOOP_HOME", "").strip() or os.path.expanduser("~/.loop")
     tok = os.environ.get("LOOP_TOKEN", "").strip()
     if not tok:
@@ -494,8 +466,8 @@ _loopd_endpoint = loopd_endpoint
 _loopd_nodes = loopd_nodes
 
 
-def _loopd_exec(node_ip: str, cmd: str, timeout: int = 30) -> dict | None:
-    """Execute `cmd` on `node_ip` via loopd. Returns {stdout, stderr, returncode} or None to fall back to Ray."""
+def _loopd_exec(node_ip: str, cmd: str, timeout: int = 30) -> dict:
+    """Execute `cmd` on `node_ip` via loopd. Returns {stdout, stderr, returncode}."""
     ans = _loopd_request(
         "POST",
         "/api/v1/exec",
@@ -503,10 +475,10 @@ def _loopd_exec(node_ip: str, cmd: str, timeout: int = 30) -> dict | None:
         timeout=max(10.0, float(timeout) + 10.0),
     )
     if ans is None:
-        return None
+        raise ConnectionError("loopd is unreachable")
     code, data = ans
     if code == 404:
-        return None  # Target node is not on loopd yet -> fall back to Ray
+        raise ConnectionError(f"node {node_ip} is not connected to loopd")
     if code != 200:
         raise RuntimeError(f"loopd exec on {node_ip} failed (HTTP {code}): {data.get('error') or data}")
     return {
@@ -516,96 +488,22 @@ def _loopd_exec(node_ip: str, cmd: str, timeout: int = 30) -> dict | None:
     }
 
 
-_ray_ready = False
-_ray_lock = threading.Lock()
-
-
-def _ensure_ray():
-    """Connect to Ray lazily, ONLY when falling back to a legacy non-loopd node."""
-    global _ray_ready, ray
-    if ray is not None and _ray_ready and ray.is_initialized():
-        return
-    with _ray_lock:
-        if ray is None:
-            import ray as _ray_pkg
-
-            ray = _ray_pkg
-        if ray.is_initialized():
-            _ray_ready = True
-            return
-        for var in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
-            os.environ.pop(var, None)
-        os.environ.setdefault("NO_PROXY", "10.0.0.0/8,127.0.0.1,localhost,*.baidu-int.com,*.baidu.com")
-        os.environ.setdefault("no_proxy", os.environ["NO_PROXY"])
-        ray.init(address=os.environ.get("RAY_ADDRESS", "auto"),
-                 ignore_reinit_error=True, logging_level="ERROR")
-        _ray_ready = True
-
-
-def _ray_run_fn(node_ip: str):
-    node_ip = _validate_ip(node_ip)
-    _ensure_ray()
-
-    @ray.remote(num_cpus=0, resources={f"node:{node_ip}": 0.001})
-    def run_on_node(cmd: str, timeout: int = 30):
-        import subprocess
-
-        r = subprocess.run(
-            cmd, shell=True, capture_output=True, text=True, timeout=timeout
-        )
-        return {"stdout": r.stdout, "stderr": r.stderr, "returncode": r.returncode}
-
-    return run_on_node
-
-
-class _DualStackRunner:
-    """Dual-backend runner pinned to `node_ip` supporting `auto` (loopd->ray), `ray`, and `loopd`."""
+class _LoopdRunner:
+    """Runner pinned to `node_ip` over loopd."""
 
     def __init__(self, node_ip: str):
         self.node_ip = _validate_ip(node_ip)
-        self._ray_fn = None
-
-    def _exec_ray(self, cmd: str, timeout: int) -> dict:
-        _ensure_ray()
-        if self._ray_fn is None:
-            self._ray_fn = _ray_run_fn(self.node_ip)
-        return ray.get(self._ray_fn.remote(cmd, timeout), timeout=timeout + 15)
 
     def exec(self, cmd: str, timeout: int = 30) -> dict:
-        mode = resolve_backend()
-        if mode == "ray":
-            return self._exec_ray(cmd, timeout)
-        if mode == "loopd":
-            res = _loopd_exec(self.node_ip, cmd, timeout=timeout)
-            if res is None:
-                raise ConnectionError(f"node {self.node_ip} is not connected to loopd (backend=loopd)")
-            return res
-
-        # Default `auto`: loopd fast-path first -> automatic Ray fallback on ANY transport error
-        try:
-            res = _loopd_exec(self.node_ip, cmd, timeout=timeout)
-            if res is not None:
-                return res
-        except Exception as exc:
-            print(f"[cc_bridge] loopd exec fallback to Ray on {self.node_ip}: {exc!r}",
-                  file=sys.stderr, flush=True)
-        return self._exec_ray(cmd, timeout)
-
-    def remote(self, cmd: str, timeout: int = 30):
-        if self._ray_fn is None:
-            self._ray_fn = _ray_run_fn(self.node_ip)
-        return self._ray_fn.remote(cmd, timeout)
+        return _loopd_exec(self.node_ip, cmd, timeout=timeout)
 
 
-def _run_fn(node_ip: str) -> _DualStackRunner:
-    return _DualStackRunner(node_ip)
+def _run_fn(node_ip: str) -> _LoopdRunner:
+    return _LoopdRunner(node_ip)
 
 
 def _invoke(run, cmd: str, timeout: int = 15) -> dict:
-    if hasattr(run, "exec"):
-        return run.exec(cmd, timeout=timeout)
-    _ensure_ray()
-    return ray.get(run.remote(cmd, timeout), timeout=timeout + 10)
+    return run.exec(cmd, timeout=timeout)
 
 
 def _norm_name(name: str) -> str:
@@ -954,17 +852,9 @@ JOB_MAP_TTL = float(os.environ.get("CC_JOB_MAP_TTL", "60"))
 _job_map_cache: tuple[float, dict] | None = None
 _job_map_lock = threading.Lock()
 
-LOOP_REGISTRY_NAME = "loop-registry"
-LOOP_NAMESPACE = "loop"
-
 
 def _get_job_name_map(force: bool = False) -> dict:
-    """ip -> {job_name, job_id, alias, user, gpus, nnode, status}.
-
-    Reads the loop-ray registry actor in-process. Degrades to bare `ray.nodes()` facts
-    (node present, job_name empty) when the actor is unreachable — never to a subprocess,
-    so a registry hiccup can't stall every caller for seconds.
-    """
+    """ip -> {job_name, job_id, alias, user, gpus, nnode, cpus, status} from loopd + owners.yaml."""
     global _job_map_cache
     with _job_map_lock:
         hit = _job_map_cache
@@ -973,81 +863,24 @@ def _get_job_name_map(force: bool = False) -> dict:
 
     job_id_to_alias, ip_to_alias = _load_owner_aliases()
     out: dict = {}
-    mode = resolve_backend()
-
-    def _merge_loopd() -> None:
-        ld_nodes = _loopd_nodes(primary_only=False)
-        if not ld_nodes:
-            return
-        for r in ld_nodes:
-            if not isinstance(r, dict):
-                continue
-            ip = r.get("node_ip") or ""
-            if not IP_RE.match(ip) or ip in out:
-                continue
-            job_id = r.get("job_id") or ""
-            out[ip] = {
-                "job_name": r.get("job_name") or r.get("agent_name") or "",
-                "job_id": job_id,
-                "alias": job_id_to_alias.get(job_id) or ip_to_alias.get(ip, ""),
-                "user": r.get("user_name") or "",
-                "gpus": r.get("gpus") or 0,
-                "nnode": r.get("nnode") or 0,
-                "cpus": r.get("cpus") or 0,
-                "status": "running" if r.get("alive", True) else (r.get("status") or ""),
-            }
-
-    def _merge_ray() -> None:
-        records = None
-        try:
-            _ensure_ray()
-            reg = ray.get_actor(LOOP_REGISTRY_NAME, namespace=LOOP_NAMESPACE)
-            records = ray.get(reg.list_all.remote(), timeout=10)
-        except Exception as e:
-            if not out:
-                print(f"[cc_bridge] job_map: registry actor unavailable ({e!r}); "
-                      f"falling back to bare ray.nodes()", file=sys.stderr, flush=True)
-
-        if isinstance(records, list):
-            for r in records:
-                if not isinstance(r, dict):
-                    continue
-                ip = r.get("node_ip") or ""
-                if not IP_RE.match(ip) or ip in out:
-                    continue
-                job_id = r.get("job_id") or ""
-                out[ip] = {
-                    "job_name": r.get("job_name") or r.get("agent_name") or "",
-                    "job_id": job_id,
-                    "alias": job_id_to_alias.get(job_id) or ip_to_alias.get(ip, ""),
-                    "user": r.get("user_name") or "",
-                    "gpus": r.get("gpus") or 0,
-                    "nnode": r.get("nnode") or 0,
-                    "status": r.get("status") or "",
-                }
-
-        try:
-            _ensure_ray()
-            for n in ray.nodes():
-                ip = n.get("NodeManagerAddress") or ""
-                if not n.get("Alive") or not IP_RE.match(ip):
-                    continue
-                entry = out.setdefault(ip, {"job_name": "", "job_id": "",
-                                            "alias": ip_to_alias.get(ip, ""),
-                                            "user": "", "status": ""})
-                res = n.get("Resources") or {}
-                entry.setdefault("gpus", int(res.get("GPU", 0)))
-                entry.setdefault("cpus", int(res.get("CPU", 0)))
-        except Exception:
-            pass
-
-    if mode == "ray":
-        _merge_ray()
-    elif mode == "loopd":
-        _merge_loopd()
-    else:
-        _merge_loopd()
-        _merge_ray()
+    ld_nodes = loopd_nodes(primary_only=False) or []
+    for r in ld_nodes:
+        if not isinstance(r, dict):
+            continue
+        ip = r.get("node_ip") or ""
+        if not IP_RE.match(ip) or ip in out:
+            continue
+        job_id = r.get("job_id") or ""
+        out[ip] = {
+            "job_name": r.get("job_name") or r.get("agent_name") or "",
+            "job_id": job_id,
+            "alias": job_id_to_alias.get(job_id) or ip_to_alias.get(ip, ""),
+            "user": r.get("user_name") or "",
+            "gpus": r.get("gpus") or 0,
+            "nnode": r.get("nnode") or 0,
+            "cpus": r.get("cpus") or 0,
+            "status": "running" if r.get("alive", True) else (r.get("status") or ""),
+        }
 
     with _job_map_lock:
         _job_map_cache = (time.time(), out)
@@ -1092,45 +925,24 @@ def _get_session_summary(run, name: str) -> str:
 
 
 def _live_node_ips() -> set:
-    """IPs of nodes currently alive across active backend(s) (`auto`, `ray`, `loopd`)."""
-    mode = resolve_backend()
-    if mode == "ray":
-        _ensure_ray()
-        return {n.get("NodeManagerAddress") for n in ray.nodes() if n.get("Alive")}
-
+    """IPs of nodes currently alive on loopd."""
+    ld_nodes = loopd_nodes(primary_only=False)
+    if ld_nodes is None:
+        raise ConnectionError("loopd is unreachable")
     live: set[str] = set()
-    loopd_ok = False
-    ld_nodes = _loopd_nodes(primary_only=False)
-    if ld_nodes is not None:
-        loopd_ok = True
-        for r in ld_nodes:
-            ip = r.get("node_ip") if isinstance(r, dict) else ""
-            if ip and r.get("alive", True):
-                live.add(ip)
-
-    if mode == "loopd":
-        if not loopd_ok:
-            raise ConnectionError("loopd is unreachable (backend=loopd)")
-        return live
-
-    try:
-        _ensure_ray()
-        for n in ray.nodes():
-            if n.get("Alive") and n.get("NodeManagerAddress"):
-                live.add(n["NodeManagerAddress"])
-        return live
-    except Exception:
-        if loopd_ok:
-            return live
-        raise
+    for r in ld_nodes:
+        ip = r.get("node_ip") if isinstance(r, dict) else ""
+        if ip and r.get("alive", True):
+            live.add(ip)
+    return live
 
 
 def _live_node_ips_or_none() -> set | None:
-    """Same, but None when liveness is unknowable (Ray blip / GCS stall)."""
+    """Same, but None when liveness is unknowable (loopd transient blip)."""
     try:
         return _live_node_ips()
     except Exception as e:
-        print(f"[cc_bridge] ray.nodes() unavailable: {e!r}", file=sys.stderr, flush=True)
+        print(f"[cc_bridge] loopd nodes unavailable: {e!r}", file=sys.stderr, flush=True)
         return None
 
 
@@ -1292,47 +1104,35 @@ validate_ip = _validate_ip
 is_busy = _is_busy
 
 
-def ray_mod():
-    """Return the ray module, connected (ccops asks for it this way)."""
-    _ensure_ray()
-    return ray
-
-
 def sh(node_ip: str, cmd: str, timeout: int = 30) -> dict:
-    """Run one shell command on a node via loopd (1xRTT) or Ray fallback; returns {stdout,stderr,returncode}."""
+    """Run one shell command on a node via loopd (1xRTT); returns {stdout,stderr,returncode}."""
     return _run_fn(node_ip).exec(cmd, timeout=timeout)
 
 
-
-
 def alive_ips() -> list:
-    """IPs of Ray nodes currently alive in the cluster."""
+    """IPs of loopd nodes currently alive in the cluster."""
     return sorted(ip for ip in _live_node_ips() if ip)
 
 
 def job_map(force: bool = False) -> dict:
-    """ip -> job facts (job_name/job_id/alias/user/gpus/status), from loop-ray's registry
-    actor + owners.yaml. Memoized JOB_MAP_TTL seconds; force=True bypasses the cache."""
+    """ip -> job facts (job_name/job_id/alias/user/gpus/status), from loopd + owners.yaml.
+    Memoized JOB_MAP_TTL seconds; force=True bypasses the cache."""
     return _get_job_name_map(force=force)
 
 
 def cc_cluster(force: bool = False) -> dict:
-    """Cluster roster: one entry per node (union of loop-ray jobs + live Ray nodes).
+    """Cluster roster: one entry per node connected to loopd.
 
-    Each node carries `alive` (its raylet is in ray.nodes()) and `status` (loop-ray job
-    state; "" = unknown, which downstream treats as live). ccops' node_live() reads both
-    to decide whether a session is writable.
+    Each node carries `alive` and `status` (`""` = unknown, which downstream treats as live).
+    ccops' node_live() reads both to decide whether a session is writable.
     """
     jm = job_map(force=force)
     live_or_none = _live_node_ips_or_none()
     if live_or_none is None:
-        # Liveness unknown: report the nodes we know of without claiming any is dead.
-        # ccops' node_live() refuses writes on alive=False, so guessing "dead" here
-        # would lock out every write on a transient Ray blip.
         nodes = [{"node_ip": ip, **facts, "alive": True, "status": facts.get("status", "")}
                  for ip, facts in sorted(jm.items())]
         return {"ok": True, "node_count": len(nodes), "nodes": nodes,
-                "liveness": "unknown (ray.nodes() unavailable)"}
+                "liveness": "unknown (loopd unavailable)"}
     live = {ip for ip in live_or_none if ip}
     nodes = []
     for ip in sorted(set(jm) | live):
@@ -1342,9 +1142,7 @@ def cc_cluster(force: bool = False) -> dict:
 
 
 def main():
-    p = argparse.ArgumentParser(description="CC Bridge — Claude Code on workers (dual-backend: loopd + Ray)")
-    p.add_argument("--backend", choices=list(VALID_BACKENDS), default=None,
-                   help="Transport backend override: auto (loopd->ray), ray, loopd")
+    p = argparse.ArgumentParser(description="CC Bridge — Claude Code / Codex / Antigravity on workers via loopd")
     sub = p.add_subparsers(dest="action", required=True)
 
     s = sub.add_parser("start")
@@ -1383,8 +1181,6 @@ def main():
     s.add_argument("session_name")
 
     args = p.parse_args()
-    if args.backend:
-        os.environ["LOOP_BACKEND"] = args.backend
 
     if args.action == "start":
         out = cc_start(args.node_ip, cwd=args.cwd, name=args.name,

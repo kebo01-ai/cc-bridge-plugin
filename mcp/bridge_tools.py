@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Bridge tool group — thin wrappers over bridge/cc_bridge.py (Ray -> tmux).
+"""Bridge tool group — thin wrappers over bridge/cc_bridge.py (loopd -> tmux).
 
 Each wrapper calls the existing cc_bridge function and returns its dict verbatim,
 converting unexpected exceptions into {"ok": False, "error": ...} so a single bad
-call never takes the MCP server down. Ray must already be initialized by the
-server lifespan before these run.
+call never takes the MCP server down.
 """
 import os
 import sys
@@ -25,7 +24,7 @@ except Exception as e:  # ray missing / not a Head box → mailbox-only server s
 
 def _guard(fn_name, *args, **kwargs) -> dict:
     if cc_bridge is None:
-        return {"ok": False, "error": f"bridge unavailable (needs ray on this host): {_IMPORT_ERR}"}
+        return {"ok": False, "error": f"bridge unavailable: {_IMPORT_ERR}"}
     try:
         return getattr(cc_bridge, fn_name)(*args, **kwargs)
     except Exception as e:

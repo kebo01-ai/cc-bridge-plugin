@@ -1,1 +1,2 @@
-ray>=2.0
+# cc_bridge.py uses Python 3.10+ stdlib only (talks to loopd over Unix socket / HTTP).
+pyyaml>=6.0

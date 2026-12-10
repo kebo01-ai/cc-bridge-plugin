@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""cc-mcp — Streamable-HTTP MCP server exposing CC Bridge over the Ray cluster.
+"""cc-mcp — Streamable-HTTP MCP server exposing CC Bridge over loopd + sqlite mailbox.
 
 Two tool groups on one server:
-  - bridge (needs Ray):   cc_send / cc_read / cc_list / cc_status  -> drives worker tmux
-  - mailbox (sqlite):     cc_register / cc_post / cc_inbox         -> agent-to-agent channel
+  - bridge (loopd):       cc_send / cc_read / cc_list / cc_status / cc_keys / cc_stop -> drives worker tmux
+  - mailbox (sqlite):     cc_register / cc_post / cc_inbox / ...                      -> agent-to-agent channel
 
-Deploy on the Ray Head. Remote Claude clients point .mcp.json at this server's URL
-with a bearer token. See README.md.
+Deploy on the Loop Head. Remote Claude / Codex / Antigravity clients point MCP config at
+this server's URL with a bearer token. See README.md.
 
 Run:
   CC_MCP_TOKEN=xxx python mcp/server.py --host 0.0.0.0 --port 8765
@@ -29,30 +29,23 @@ from mcp.server.mcpserver import MCPServer  # noqa: E402  (mcp 2.x; FastMCP was 
 from mcp.server.transport_security import TransportSecuritySettings  # noqa: E402
 
 # Set by main() before the app is built.
-CONFIG = {"token": None, "ray_address": "auto", "use_ray": True, "allowed_hosts": None}
+CONFIG = {"token": None, "allowed_hosts": None}
 
 
 @contextlib.asynccontextmanager
 async def lifespan(_server: "MCPServer"):
-    """Prefer zero-Ray loopd transport; Ray initializes lazily in cc_bridge only if a
-    legacy non-loopd node is targeted (keeping mailbox immune to Ray GCS SIGABRT).
-    """
-    if CONFIG["use_ray"] and CONFIG["ray_address"] and CONFIG["ray_address"] != "auto":
-        os.environ.setdefault("RAY_ADDRESS", CONFIG["ray_address"])
-    elif not CONFIG["use_ray"]:
-        os.environ["LOOP_DISABLE_RAY"] = "1"
-    print("[cc-mcp] bridge (loopd-first + lazy Ray fallback) and mailbox live", flush=True)
+    print("[cc-mcp] bridge (loopd) and mailbox live", flush=True)
     yield
 
 
 def build_mcp() -> "MCPServer":
     mcp = MCPServer(
         "cc-bridge",
-        instructions="Drive and observe Claude Code sessions on Ray worker nodes, "
+        instructions="Drive and observe Claude Code / Codex / Antigravity sessions on Loop worker nodes, "
         "and exchange messages between agents via a shared mailbox.",
         lifespan=lifespan,
     )
-    # bridge group (Ray -> tmux)
+    # bridge group (loopd -> tmux)
     mcp.add_tool(bridge_tools.cc_send)
     mcp.add_tool(bridge_tools.cc_read)
     mcp.add_tool(bridge_tools.cc_list)
@@ -125,8 +118,9 @@ def main():
                         "--dangerously-skip-permissions Claude on workers, so this is "
                         "remote code execution for anyone who can reach the port. "
                         "Localhost experiments only.")
-    p.add_argument("--ray-address", default="auto")
-    p.add_argument("--no-ray", action="store_true", help="skip Ray init (mailbox-only / testing)")
+    # Kept hidden as harmless no-ops so legacy launchers / integration tests passing them don't fail CLI parse.
+    p.add_argument("--ray-address", default=None, help=argparse.SUPPRESS)
+    p.add_argument("--no-ray", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--access-log", action="store_true", help="enable verbose HTTP request logs for debugging")
     p.add_argument("--allowed-hosts", default=None,
                    help="comma-list of Host:port to allow (keeps DNS-rebinding protection on). "
@@ -134,8 +128,6 @@ def main():
     opt = p.parse_args()
 
     CONFIG["token"] = os.environ.get(opt.token_env) or None
-    CONFIG["ray_address"] = opt.ray_address
-    CONFIG["use_ray"] = not opt.no_ray
     CONFIG["allowed_hosts"] = [h.strip() for h in opt.allowed_hosts.split(",")] if opt.allowed_hosts else None
 
     if not CONFIG["token"]:
@@ -171,8 +163,7 @@ def main():
         ),
         CONFIG["token"],
     )
-    print(f"[cc-mcp] serving on http://{opt.host}:{opt.port}/mcp  (ray={'off' if opt.no_ray else CONFIG['ray_address']})",
-          flush=True)
+    print(f"[cc-mcp] serving on http://{opt.host}:{opt.port}/mcp  (transport=loopd)", flush=True)
     mailbox.configure_logging()
     logging.getLogger("mcp").setLevel(logging.WARNING)
     uvicorn.run(app, host=opt.host, port=opt.port, access_log=opt.access_log, timeout_graceful_shutdown=5)
