@@ -171,9 +171,32 @@ def _kind_spec(kind: str) -> dict:
     return AGENT_KINDS.get(kind or DEFAULT_KIND, AGENT_KINDS[DEFAULT_KIND])
 
 
-def _registered_kind(name: str) -> str:
-    """Agent kind recorded for a session; legacy/unregistered sessions default to claude."""
-    return (_load_registry().get(name) or {}).get("kind") or DEFAULT_KIND
+def _registry_lookup(reg: dict, name: str, node_ip: str | None = None) -> dict:
+    """Resolve registry metadata for `(node_ip, name)`, preserving legacy flat `name` keys."""
+    if node_ip:
+        scoped = reg.get(f"{node_ip}/{name}")
+        if isinstance(scoped, dict):
+            return scoped
+    ent = reg.get(name)
+    if isinstance(ent, dict) and (not node_ip or not ent.get("node_ip") or ent.get("node_ip") == node_ip):
+        return ent
+    return {}
+
+
+def _registered_kind(name: str, run=None, node_ip: str | None = None) -> str:
+    """Agent kind recorded for a session; falls back to tmux `@cc_kind` then claude."""
+    kind = _registry_lookup(_load_registry(), name, node_ip=node_ip).get("kind") or ""
+    if kind in AGENT_KINDS:
+        return kind
+    if run is not None:
+        try:
+            r = _invoke(run, f"tmux show-option -qv -t {name} @cc_kind", timeout=10)
+            tk = (r.get("stdout") or "").strip()
+            if tk in AGENT_KINDS:
+                return tk
+        except Exception:
+            pass
+    return DEFAULT_KIND
 
 
 def _boot_state(pane: str, kind: str) -> str:
@@ -194,9 +217,18 @@ def _boot_state(pane: str, kind: str) -> str:
 def _config_envs_path() -> str:
     """Path to loop's `config/envs` (the owner-managed key source). `CC_ENVS_FILE` overrides;
     default is derived from this file's real location (loop/3rdparty/cc-bridge-plugin/bridge →
-    loop/config/envs), so a symlinked deploy still points back at the real repo."""
-    return os.environ.get("CC_ENVS_FILE") or os.path.normpath(
-        os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "..", "config", "envs"))
+    loop/config/envs), falling back to the Head repo path when deployed as an external copy."""
+    if os.environ.get("CC_ENVS_FILE"):
+        return os.environ["CC_ENVS_FILE"]
+    rel = os.path.normpath(
+        os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "..", "config", "envs")
+    )
+    if os.path.isfile(rel):
+        return rel
+    fallback = "/root/paddlejob/workspace/env_run/kebo01/loop/config/envs"
+    if os.path.isfile(fallback):
+        return fallback
+    return rel
 
 
 def _read_envs_var(path: str, names: tuple) -> str:
@@ -342,24 +374,35 @@ def _registry_txn():
 
 
 def _register_session(name: str, node_ip: str, cwd: str, role: str = "", kind: str = DEFAULT_KIND):
-    """Register a session in the registry."""
+    """Register a session in the registry (avoiding cross-node collision when two nodes share a session name)."""
     with _registry_txn():
         registry = _load_registry()
-        registry[name] = {
+        entry = {
             "node_ip": node_ip,
             "cwd": cwd,
             "role": role,
             "kind": kind,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }
+        existing = registry.get(name)
+        if isinstance(existing, dict) and existing.get("node_ip") and existing.get("node_ip") != node_ip:
+            registry[f"{node_ip}/{name}"] = entry
+        else:
+            registry[name] = entry
         _save_registry(registry)
 
 
-def _unregister_session(name: str):
+def _unregister_session(name: str, node_ip: str | None = None):
     """Remove a session from the registry."""
     with _registry_txn():
         registry = _load_registry()
-        registry.pop(name, None)
+        if node_ip:
+            registry.pop(f"{node_ip}/{name}", None)
+            existing = registry.get(name)
+            if isinstance(existing, dict) and (not existing.get("node_ip") or existing.get("node_ip") == node_ip):
+                registry.pop(name, None)
+        else:
+            registry.pop(name, None)
         _save_registry(registry)
 
 
@@ -442,7 +485,7 @@ def _loopd_request(method: str, path: str, body: dict | None = None, timeout: fl
         conn.request(method, path, body=payload, headers=hdrs)
         resp = conn.getresponse()
         raw = resp.read()
-    except OSError:
+    except (OSError, http.client.HTTPException):
         return None
     finally:
         conn.close()
@@ -460,6 +503,16 @@ def loopd_nodes(primary_only: bool = False) -> list[dict] | None:
         return None
     nodes = ans[1].get("nodes")
     return nodes if isinstance(nodes, list) else []
+
+
+def loopd_uptime_sec() -> int | None:
+    ans = _loopd_request("GET", "/healthz", timeout=1.5)
+    if ans is None or ans[0] != 200 or not isinstance(ans[1], dict):
+        return None
+    try:
+        return int(ans[1].get("uptime_sec", 0))
+    except (TypeError, ValueError):
+        return None
 
 
 _loopd_endpoint = loopd_endpoint
@@ -481,10 +534,14 @@ def _loopd_exec(node_ip: str, cmd: str, timeout: int = 30) -> dict:
         raise ConnectionError(f"node {node_ip} is not connected to loopd")
     if code != 200:
         raise RuntimeError(f"loopd exec on {node_ip} failed (HTTP {code}): {data.get('error') or data}")
+    rc = int(data.get("returncode", 0))
+    err_txt = str(data.get("error") or data.get("stderr") or "")
+    if rc in (-1, 124) and "timed out" in err_txt.lower():
+        raise TimeoutError(data.get("error") or f"command timed out on {node_ip} ({timeout}s)")
     return {
         "stdout": data.get("stdout") or "",
         "stderr": data.get("stderr") or "",
-        "returncode": int(data.get("returncode", 0)),
+        "returncode": rc,
     }
 
 
@@ -710,7 +767,7 @@ def cc_send(node_ip: str, name: str, message: str, wait: bool = False,
     name = _norm_name(name)
     if not _has_session(run, name):
         return {"ok": False, "error": f"Session '{name}' not found"}
-    kind = _registered_kind(name)
+    kind = _registered_kind(name, run=run, node_ip=node_ip)
 
     # Serialize the keystroke delivery per pane: two concurrent sends would otherwise
     # interleave characters into the same prompt. Only the typing is held — the
@@ -761,7 +818,7 @@ def cc_read(node_ip: str, name: str, lines: int = 80) -> dict:
     if not _has_session(run, name):
         return {"ok": False, "error": f"Session '{name}' not found"}
     pane = _capture(run, name, lines)
-    kind = _registered_kind(name)
+    kind = _registered_kind(name, run=run, node_ip=node_ip)
     return {"ok": True, "name": name, "kind": kind, "busy": _busy(run, name, kind, pane), "output": _clean(pane)}
 
 
@@ -782,7 +839,7 @@ def cc_status(node_ip: str, name: str) -> dict:
     run = _run_fn(node_ip)
     name = _norm_name(name)
 
-    kind = _registered_kind(name)
+    kind = _registered_kind(name, run=run, node_ip=node_ip)
     proc = _kind_spec(kind)["proc"]
 
     # 1. tmux session exists?
@@ -852,21 +909,27 @@ _job_map_lock = threading.Lock()
 
 
 def _get_job_name_map(force: bool = False) -> dict:
-    """ip -> {job_name, job_id, alias, user, gpus, nnode, cpus, status} from loopd + owners.yaml."""
+    """ip -> {job_name, job_id, alias, user, rank, gpus, nnode, cpus, status} from loopd + owners.yaml."""
     global _job_map_cache
     with _job_map_lock:
         hit = _job_map_cache
         if not force and hit and time.time() - hit[0] < JOB_MAP_TTL:
             return hit[1]
 
+    ld_nodes = loopd_nodes(primary_only=False)
+    if ld_nodes is None:
+        with _job_map_lock:
+            return _job_map_cache[1] if _job_map_cache else {}
+
     job_id_to_alias, ip_to_alias = _load_owner_aliases()
     out: dict = {}
-    ld_nodes = loopd_nodes(primary_only=False) or []
     for r in ld_nodes:
         if not isinstance(r, dict):
             continue
         ip = r.get("node_ip") or ""
-        if not IP_RE.match(ip) or ip in out:
+        if not IP_RE.match(ip):
+            continue
+        if ip in out and int(out[ip].get("rank") or 0) == 0 and int(r.get("rank") or 0) != 0:
             continue
         job_id = r.get("job_id") or ""
         out[ip] = {
@@ -874,6 +937,7 @@ def _get_job_name_map(force: bool = False) -> dict:
             "job_id": job_id,
             "alias": job_id_to_alias.get(job_id) or ip_to_alias.get(ip, ""),
             "user": r.get("user_name") or "",
+            "rank": int(r.get("rank") or 0),
             "gpus": r.get("gpus") or 0,
             "nnode": r.get("nnode") or 0,
             "cpus": r.get("cpus") or 0,
@@ -976,8 +1040,9 @@ def cc_list(node_ip: str = None, with_summary: bool = True, force: bool = False)
     """List cc sessions on one node, or (node_ip=None) across the live-registry nodes.
 
     Returns {ok, session_count, sessions:[{name,node_ip,job_name,alias,role,cwd,state,
-    summary}], unreachable_nodes?}. For the full scan, dead registry nodes (absent from
-    ray.nodes()) are pruned and skipped so one recycled node can't stall or hang the sweep.
+    summary}], unreachable_nodes?}. For the full scan, dead registry nodes are pruned ONLY
+    after loopd has been up >= 60s AND the node has been absent >= 120s (so a loopd restart
+    reconnect window never wipes codex/antigravity metadata from sessions.json).
     """
     jm = job_map(force=force)
     reg = _load_registry()
@@ -986,31 +1051,49 @@ def cc_list(node_ip: str = None, with_summary: bool = True, force: bool = False)
         targets = [_validate_ip(node_ip)]
     else:
         live = _live_node_ips_or_none()
-        reg_ips = {v.get("node_ip") for v in reg.values() if v.get("node_ip")}
+        reg_ips = {v.get("node_ip") for v in reg.values() if isinstance(v, dict) and v.get("node_ip")}
         if live is None:
-            # Liveness unknown (Ray blip). Scan what the registry claims and DO NOT
-            # prune: treating "can't ask" as "all dead" once emptied sessions.json.
             targets = sorted(reg_ips)
         else:
-            # Auto-cleanup: a node absent from the Ray cluster is unreachable by
-            # definition (we only reach panes via Ray), so its sessions are gone.
-            # Guarded by `live` being non-empty — an empty cluster answer is suspect.
-            if live:
-                dead = [k for k, v in reg.items() if v.get("node_ip") not in live]
-                if dead:
-                    with _registry_txn():
-                        cur = _load_registry()
-                        for k in dead:
-                            cur.pop(k, None)
+            uptime = loopd_uptime_sec()
+            if live and uptime is not None and uptime >= 60:
+                now_ts = time.time()
+                dirty = False
+                to_prune: list[str] = []
+                with _registry_txn():
+                    cur = _load_registry()
+                    for k, v in list(cur.items()):
+                        if not isinstance(v, dict):
+                            continue
+                        vip = v.get("node_ip")
+                        if vip in live:
+                            if "missing_since" in v:
+                                v.pop("missing_since", None)
+                                dirty = True
+                        elif vip:
+                            ms = float(v.get("missing_since") or 0)
+                            if ms <= 0:
+                                v["missing_since"] = now_ts
+                                dirty = True
+                            elif now_ts - ms >= 120:
+                                cur.pop(k, None)
+                                to_prune.append(k)
+                                dirty = True
+                    if dirty:
                         _save_registry(cur)
-                    reg = {k: v for k, v in reg.items() if k not in dead}
-                    pruned = sorted(dead)
+                    reg = cur
+                pruned = sorted(to_prune)
             targets = sorted(reg_ips & live) or sorted(live)
 
     sessions, unreachable = [], []
     for ip in targets:
         try:
-            r = sh(ip, f"tmux list-sessions 2>/dev/null | grep '^{TMUX_PREFIX}' || echo NONE", 20)
+            r = sh(
+                ip,
+                f"tmux list-sessions -F '#{{session_name}}\tcc:#{{@cc_state}}\tck:#{{@cc_kind}}' 2>/dev/null "
+                f"| grep '^{TMUX_PREFIX}' || echo NONE",
+                20,
+            )
         except Exception:
             unreachable.append(ip)
             continue
@@ -1018,18 +1101,15 @@ def cc_list(node_ip: str = None, with_summary: bool = True, force: bool = False)
             continue
         facts = jm.get(ip, {})
         for line in r["stdout"].strip().splitlines():
-            name = line.split(":")[0].strip()
-            # The name comes from remote `tmux ls` and goes straight back into a remote
-            # command, so hold it to the same regex as caller-supplied names.
+            parts = line.split("\t")
+            name = parts[0].split(":")[0].strip() if parts else ""
             if not name or not SESSION_NAME_RE.match(name):
                 continue
-            kind = (reg.get(name) or {}).get("kind") or DEFAULT_KIND
-            # Prefer the hook-written @cc_state option; only capture+scrape the pane as a
-            # fallback for sessions without hooks (saves a capture per session per node).
-            try:
-                state = sh(ip, f"tmux show-option -qv -t {name} @cc_state", 10)["stdout"].strip()
-            except Exception:
-                state = ""
+            reg_ent = _registry_lookup(reg, name, node_ip=ip)
+            tmux_state = parts[1][3:].strip() if len(parts) > 1 and parts[1].startswith("cc:") else ""
+            tmux_kind = parts[2][3:].strip() if len(parts) > 2 and parts[2].startswith("ck:") else ""
+            kind = (tmux_kind if tmux_kind in AGENT_KINDS else "") or reg_ent.get("kind") or DEFAULT_KIND
+            state = tmux_state
             if state not in ("busy", "idle"):
                 pane = ""
                 try:
@@ -1040,8 +1120,8 @@ def cc_list(node_ip: str = None, with_summary: bool = True, force: bool = False)
             entry = {
                 "name": name, "node_ip": ip,
                 "job_name": facts.get("job_name", ""), "alias": facts.get("alias", ""),
-                "role": (reg.get(name) or {}).get("role", ""),
-                "cwd": (reg.get(name) or {}).get("cwd", ""),
+                "role": reg_ent.get("role", ""),
+                "cwd": reg_ent.get("cwd", ""),
                 "kind": kind,
                 "state": state,
             }
@@ -1084,7 +1164,7 @@ def cc_stop(node_ip: str, name: str) -> dict:
             timeout=15,
         )
         if "OK" in r["stdout"]:
-            _unregister_session(name)
+            _unregister_session(name, node_ip=node_ip)
             return {"ok": True, "name": name, "action": "stopped"}
     return {"ok": False, "error": r["stdout"]}
 

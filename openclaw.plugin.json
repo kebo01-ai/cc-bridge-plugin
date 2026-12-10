@@ -1,7 +1,7 @@
 {
   "id": "cc-bridge-plugin",
   "name": "CC Bridge",
-  "description": "Manage Claude Code sessions on worker nodes via tmux + Ray",
+  "description": "Manage Claude Code / Codex / Antigravity sessions on worker nodes via tmux + loopd",
   "contracts": {
     "tools": ["cc_start", "cc_send", "cc_read", "cc_keys", "cc_list", "cc_stop", "cc_on", "cc_off", "cc_status"]
   },
@@ -13,7 +13,7 @@
     "properties": {
       "pythonPath": {
         "type": "string",
-        "description": "Path to Python interpreter with ray installed"
+        "description": "Path to Python interpreter (default: python3)"
       },
       "bridgePath": {
         "type": "string",
@@ -25,7 +25,7 @@
       },
       "rayAddress": {
         "type": "string",
-        "description": "Ray cluster address (default: auto)"
+        "description": "Deprecated (no-op; CC Bridge now uses loopd)"
       },
       "sessionPrefix": {
         "type": "string",

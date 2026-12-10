@@ -6,7 +6,7 @@ import { resolve } from "node:path";
 /**
  * CC Bridge — OpenClaw Plugin
  *
- * Manage Claude Code sessions on worker nodes via tmux + Ray remote.
+ * Manage Claude Code / Codex / Antigravity sessions on worker nodes via tmux + loopd.
  * All paths and settings are configurable via plugin config.
  */
 
@@ -26,7 +26,7 @@ function lockKey(nodeIp: string, sessionName: string): string {
 const ConfigSchema = Type.Object({
   pythonPath: Type.Optional(
     Type.String({
-      description: "Path to Python interpreter with ray installed (default: python3)",
+      description: "Path to Python interpreter (default: python3)",
       default: "python3",
     })
   ),
@@ -42,8 +42,7 @@ const ConfigSchema = Type.Object({
   ),
   rayAddress: Type.Optional(
     Type.String({
-      description: "Ray cluster address (default: 'auto' — connects to local cluster)",
-      default: "auto",
+      description: "Deprecated (no-op; CC Bridge now uses loopd)",
     })
   ),
   sessionPrefix: Type.Optional(
@@ -119,7 +118,6 @@ async function runBridge(args: string[], config: Config, lock?: string): Promise
           encoding: "utf-8",
           env: {
             ...process.env,
-            RAY_ADDRESS: config.rayAddress || "auto",
             CC_BRIDGE_PREFIX: config.sessionPrefix || "cc-",
           },
           maxBuffer: 4 * 1024 * 1024,
@@ -154,7 +152,7 @@ async function runBridge(args: string[], config: Config, lock?: string): Promise
 export default defineToolPlugin({
   id: "cc-bridge-plugin",
   name: "CC Bridge",
-  description: "Manage Claude Code sessions on worker nodes via tmux + Ray remote.",
+  description: "Manage Claude Code / Codex / Antigravity sessions on worker nodes via tmux + loopd.",
   configSchema: ConfigSchema,
   tools: (tool) => [
     tool({
