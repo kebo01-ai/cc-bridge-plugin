@@ -409,7 +409,7 @@ def _unregister_session(name: str, node_ip: str | None = None):
 def _get_registered_nodes() -> list[str]:
     """Get unique node IPs from registry."""
     registry = _load_registry()
-    return list({v["node_ip"] for v in registry.values()})
+    return list({v["node_ip"] for v in registry.values() if isinstance(v, dict) and v.get("node_ip")})
 
 
 # ---------------------------------------------------------------------------
@@ -663,7 +663,7 @@ def _send_keys_unlocked(run, name: str, literal: str = None, key: str = None):
         _invoke(run, f"tmux send-keys -t {name} {validate_key(key)}", timeout=15)
     else:
         escaped = literal.replace("'", "'\\''")
-        _invoke(run, f"tmux send-keys -t {name} '{escaped}'", timeout=15)
+        _invoke(run, f"tmux send-keys -l -t {name} -- '{escaped}'", timeout=15)
 
 
 def _send_keys(run, name: str, literal: str = None, key: str = None):

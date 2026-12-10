@@ -372,19 +372,20 @@ def _poll(me, since_id, wait, timeout, mark_read, pending_only=False, auto_only=
     timeout = max(0, min(int(timeout or 0), MAX_WAIT_S))
     started = time.monotonic(); deadline = started + timeout
     with _db() as c:
-        # A condition closes the check/sleep race with same-process post. A bounded
-        # fallback also observes writes made by another service process during upgrades.
         canonical = _resolve(c, me)
-        condition = _condition(canonical)
-        with condition:
-            while True:
+    # Release the SQLite connection before sleeping on condition.wait so long polls
+    # never block WAL checkpointing or hold open transactions across 120s waits.
+    condition = _condition(canonical)
+    with condition:
+        while True:
+            with _db() as c:
                 if instance_id:
                     row = c.execute('SELECT instance_id FROM agents WHERE name=?', (canonical,)).fetchone()
                     if not row or row[0] != instance_id:
                         raise ValueError('stale receiver instance')
                 msgs = _fetch(me, since_id, c, mark_read, pending_only, auto_only, limit)
-                if msgs or not wait or time.monotonic() >= deadline:
-                    return {'ok': True, 'me': canonical, 'messages': msgs,
-                            'cursor': max(since_id, msgs[-1]['id']) if msgs else since_id,
-                            'waited': round(time.monotonic() - started, 3), 'protocol': 2}
-                condition.wait(min(5, max(0, deadline - time.monotonic())))
+            if msgs or not wait or time.monotonic() >= deadline:
+                return {'ok': True, 'me': canonical, 'messages': msgs,
+                        'cursor': max(since_id, msgs[-1]['id']) if msgs else since_id,
+                        'waited': round(time.monotonic() - started, 3), 'protocol': 2}
+            condition.wait(min(5, max(0, deadline - time.monotonic())))
