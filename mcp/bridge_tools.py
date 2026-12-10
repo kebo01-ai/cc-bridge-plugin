@@ -32,9 +32,8 @@ def _guard(fn_name, *args, **kwargs) -> dict:
 
 
 # --- node-name echo (addressing stays by IP; we only annotate results) ---
-# No cache here: cc_bridge.job_map() reads loop-ray's registry actor in-process and is
-# itself memoized (CC_JOB_MAP_TTL). A second TTL layer only existed to hide the old
-# subprocess-based job_map and would make a stale name outlive the engine's own TTL.
+# No cache here: cc_bridge.job_map() reads loopd `/api/v1/nodes` in-process and is
+# itself memoized (CC_JOB_MAP_TTL).
 def _node_label(node_ip: str) -> dict:
     ident = {"node_ip": node_ip}
     if cc_bridge is None or not node_ip:

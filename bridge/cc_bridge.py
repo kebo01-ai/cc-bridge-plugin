@@ -843,9 +843,7 @@ def _load_owner_aliases() -> tuple[dict, dict]:
     return job_id_to_alias, ip_to_alias
 
 
-# job facts come from loop-ray's registry actor, which is itself a cache the `loop-ray
-# status` CLI also reads — so reading the actor is exactly as fresh as shelling out, minus
-# ~4s of process start + working-dir packaging per call. Memoized because one roster
+# job facts come from loopd `/api/v1/nodes` + owners.yaml, memoized because one roster
 # refresh asks for this once per node it lists. Pass force=True (the board's manual
 # refresh does) to bypass.
 JOB_MAP_TTL = float(os.environ.get("CC_JOB_MAP_TTL", "60"))
