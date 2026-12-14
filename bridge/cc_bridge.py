@@ -108,7 +108,10 @@ AGY_PROMPT_MARKERS = (
     "Do you trust",
 )
 DEFAULT_AGY_PROXY = "http://agent.baidu.com:8891"
-DEFAULT_AGY_NO_PROXY = "10.0.0.0/8,127.0.0.1,localhost,*.baidu-int.com,*.baidu.com"
+DEFAULT_AGY_NO_PROXY = (
+    "10.24.21.165,10.12.202.11,10.12.214.83,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,"
+    "127.0.0.1,localhost,.baidu-int.com,.baidu.com,*.baidu-int.com,*.baidu.com,baidubce.com,bj.bcebos.com"
+)
 
 # Per-agent launch + detection spec. `kind` selects which binary/flags to start and which
 # marker sets to scrape. Binaries are env-overridable so a node can point at a non-PATH
@@ -166,9 +169,21 @@ AGENT_KINDS = {
 DEFAULT_KIND = "claude"
 
 
+KIND_ALIASES = {
+    "agy": "antigravity",
+    "cc": "claude",
+}
+
+
+def _normalize_kind(kind: str) -> str:
+    k = (kind or "").strip().lower()
+    k = KIND_ALIASES.get(k, k)
+    return k if k in AGENT_KINDS else DEFAULT_KIND
+
+
 def _kind_spec(kind: str) -> dict:
     """Resolve an agent-kind spec; unknown kinds fall back to the default (claude)."""
-    return AGENT_KINDS.get(kind or DEFAULT_KIND, AGENT_KINDS[DEFAULT_KIND])
+    return AGENT_KINDS[_normalize_kind(kind)]
 
 
 def _registry_lookup(reg: dict, name: str, node_ip: str | None = None) -> dict:
@@ -373,8 +388,11 @@ def _registry_txn():
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
-def _register_session(name: str, node_ip: str, cwd: str, role: str = "", kind: str = DEFAULT_KIND):
+def _register_session(name: str, node_ip: str, cwd: str, role: str = "", kind: str = DEFAULT_KIND,
+                      notify_mailbox: str = ""):
     """Register a session in the registry (avoiding cross-node collision when two nodes share a session name)."""
+    kind = _normalize_kind(kind)
+    notify_mailbox = (notify_mailbox or "").strip()
     with _registry_txn():
         registry = _load_registry()
         entry = {
@@ -384,6 +402,9 @@ def _register_session(name: str, node_ip: str, cwd: str, role: str = "", kind: s
             "kind": kind,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }
+        if notify_mailbox:
+            entry["notify_mailbox"] = notify_mailbox
+            entry["notify_exited_sent"] = False
         existing = registry.get(name)
         if isinstance(existing, dict) and existing.get("node_ip") and existing.get("node_ip") != node_ip:
             registry[f"{node_ip}/{name}"] = entry
@@ -410,6 +431,97 @@ def _get_registered_nodes() -> list[str]:
     """Get unique node IPs from registry."""
     registry = _load_registry()
     return list({v["node_ip"] for v in registry.values() if isinstance(v, dict) and v.get("node_ip")})
+
+
+def _registry_key_for(registry: dict, name: str, node_ip: str) -> str:
+    scoped = f"{node_ip}/{name}"
+    if scoped in registry:
+        return scoped
+    existing = registry.get(name)
+    if isinstance(existing, dict) and existing.get("node_ip") and existing.get("node_ip") != node_ip:
+        return scoped
+    return name
+
+
+def cc_watch_bind(node_ip: str, name: str, notify_mailbox: str = "") -> dict:
+    """Bind (or unbind when notify_mailbox='') a session's transition events to a mailbox."""
+    run = _run_fn(node_ip)
+    name = _norm_name(name)
+    mb = (notify_mailbox or "").strip()
+    if not _has_session(run, name):
+        return {"ok": False, "error": f"Session '{name}' not found on {node_ip}", "name": name}
+
+    if mb:
+        cmd = f"tmux set -t {name} @cc_notify_mailbox {shlex.quote(mb)} && echo OK"
+    else:
+        cmd = f"tmux set -u -t {name} @cc_notify_mailbox 2>/dev/null || true; echo OK"
+    r = _invoke(run, cmd, timeout=10)
+    if "OK" not in (r.get("stdout") or ""):
+        return {"ok": False, "error": r.get("stderr") or "failed setting @cc_notify_mailbox", "name": name}
+
+    kind = _registered_kind(name, run=run, node_ip=node_ip)
+    with _registry_txn():
+        registry = _load_registry()
+        key = _registry_key_for(registry, name, node_ip)
+        ent = registry.get(key)
+        if not isinstance(ent, dict):
+            ent = {
+                "node_ip": node_ip,
+                "cwd": "~",
+                "role": "",
+                "kind": kind,
+                "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            }
+        if mb:
+            ent["notify_mailbox"] = mb
+            ent["notify_exited_sent"] = False
+            ent["notify_miss_streak"] = 0
+        else:
+            ent.pop("notify_mailbox", None)
+            ent.pop("notify_exited_sent", None)
+            ent.pop("notify_miss_streak", None)
+        registry[key] = ent
+        _save_registry(registry)
+
+    return {"ok": True, "name": name, "node_ip": node_ip, "kind": kind, "notify_mailbox": mb}
+
+
+def list_watched_sessions() -> list[dict]:
+    """Return all registered sessions that have a non-empty notify_mailbox."""
+    registry = _load_registry()
+    out = []
+    for key, ent in registry.items():
+        if not isinstance(ent, dict):
+            continue
+        mb = (ent.get("notify_mailbox") or "").strip()
+        ip = (ent.get("node_ip") or "").strip()
+        if not mb or not ip:
+            continue
+        name = key.split("/", 1)[1] if "/" in key else key
+        out.append({
+            "key": key,
+            "name": name,
+            "node_ip": ip,
+            "kind": _normalize_kind(ent.get("kind") or DEFAULT_KIND),
+            "notify_mailbox": mb,
+            "exited_sent": bool(ent.get("notify_exited_sent", False)),
+            "miss_streak": int(ent.get("notify_miss_streak", 0) or 0),
+        })
+    return out
+
+
+def mark_watch_state(node_ip: str, name: str, *, miss_streak: int, exited_sent: bool):
+    """Persist watchdog probe state for a watched session."""
+    with _registry_txn():
+        registry = _load_registry()
+        key = _registry_key_for(registry, name, node_ip)
+        ent = registry.get(key)
+        if not isinstance(ent, dict) or not ent.get("notify_mailbox"):
+            return
+        ent["notify_miss_streak"] = int(miss_streak)
+        ent["notify_exited_sent"] = bool(exited_sent)
+        registry[key] = ent
+        _save_registry(registry)
 
 
 # ---------------------------------------------------------------------------
@@ -672,7 +784,7 @@ def _send_keys(run, name: str, literal: str = None, key: str = None):
 
 
 def _launch_cmd(kind: str, name: str, q_cwd: str, bin_override: str = None,
-                env_prefix: str = None) -> str:
+                env_prefix: str = None, notify_mailbox: str = "") -> str:
     """Build the remote shell command that starts an agent of `kind` in a fresh tmux.
 
     Pure string construction (no Ray) so launch logic is unit-testable. `name` is already
@@ -683,31 +795,44 @@ def _launch_cmd(kind: str, name: str, q_cwd: str, bin_override: str = None,
     secret-resolved prefix here for codex); default keeps the static `env`, so the claude
     command stays byte-identical and this function never has to read secrets.
     """
-    spec = _kind_spec(kind)
-    kind_key = kind if kind in AGENT_KINDS else DEFAULT_KIND
+    kind_key = _normalize_kind(kind)
+    spec = AGENT_KINDS[kind_key]
     agent_bin = bin_override or spec["bin"]
     agent_args = " ".join(shlex.quote(a) for a in spec["args"])
     env = spec["env"] if env_prefix is None else env_prefix
+    # Ensure non-login tmux shells still locate ~/.local/bin, ~/.loop/bin, and nvm Node bins.
+    path_setup = (
+        'export PATH="$HOME/.local/bin:$HOME/.loop/bin:/usr/local/bin:/usr/local/sbin:/opt/homebrew/bin:$PATH"; '
+        'for _nd in "$HOME"/.nvm/versions/node/*/bin; do [ -d "$_nd" ] && PATH="$_nd:$PATH"; done; '
+    )
     # cwd/bin come from a caller (LLM/MCP/workbench) and land in a remote shell → quote them.
-    inner = f"cd {q_cwd} && {env}{shlex.quote(agent_bin)} {agent_args}"
+    inner = f"{path_setup}cd {q_cwd} && {env}{shlex.quote(agent_bin)} {agent_args}"
+    notify_opt = ""
+    if (notify_mailbox or "").strip():
+        notify_opt = f"tmux set -t {name} @cc_notify_mailbox {shlex.quote(notify_mailbox.strip())} && "
     return (
+        f"test -d {q_cwd} && "
         f"tmux new-session -d -s {name} -c {q_cwd} && "
         f"tmux set -t {name} @cc_kind {shlex.quote(kind_key)} && "
+        f"{notify_opt}"
         f"tmux send-keys -t {name} {shlex.quote(inner)} Enter && "
         f"echo OK"
     )
 
 
 def cc_start(node_ip: str, name: str = None, cwd: str = "~", role: str = "",
-             claude_path: str = None, kind: str = DEFAULT_KIND) -> dict:
+             claude_path: str = None, kind: str = DEFAULT_KIND,
+             wait_timeout: int = 15, notify_mailbox: str = "") -> dict:
     """Start an agent session in a fresh tmux on `node_ip`.
 
-    `kind` selects the agent (claude | codex); unknown kinds fall back to claude. Positional
-    order is (node_ip, name, cwd, role) — ccops.py calls it positionally that way; do not
+    `kind` selects the agent (claude | codex | antigravity / agy); unknown kinds fall back to claude.
+    Positional order is (node_ip, name, cwd, role) — ccops.py calls it positionally that way; do not
     reorder without fixing that caller. `claude_path` is kept as a legacy binary override.
     """
     run = _run_fn(node_ip)
-    kind = kind if kind in AGENT_KINDS else DEFAULT_KIND
+    kind = _normalize_kind(kind)
+    notify_mailbox = (notify_mailbox or "").strip()
+    wait_secs = max(0, min(int(wait_timeout if wait_timeout is not None else 15), 60))
     if name is None:
         name = f"cc-{int(time.time()) % 100000}"
     else:
@@ -730,16 +855,20 @@ def cc_start(node_ip: str, name: str = None, cwd: str = "~", role: str = "",
             return {"ok": False, "error": str(exc), "name": name}
 
         q_cwd = quote_path(resolve_cwd)
-        cmd = _launch_cmd(kind, name, q_cwd, bin_override=claude_path, env_prefix=env_prefix)
+        cmd = _launch_cmd(kind, name, q_cwd, bin_override=claude_path, env_prefix=env_prefix,
+                          notify_mailbox=notify_mailbox)
         r = _invoke(run, cmd, timeout=20)
         if "OK" not in r["stdout"]:
-            return {"ok": False, "error": r["stderr"] or r["stdout"], "name": name}
+            err = (r.get("stderr") or r.get("stdout") or "").strip()
+            if not err:
+                err = f"launch failed (verify cwd {resolve_cwd!r} exists and tmux is installed)"
+            return {"ok": False, "error": err, "name": name}
 
         # Wait for the agent to boot. A popup/onboarding screen is NEVER ready: if this kind has
         # a safe auto-pass key (claude's trust-folder → Enter) we send it; otherwise (codex's
         # sign-in menu) we leave it for a human/agent rather than blind-navigating a menu.
         prompt_key = _kind_spec(kind).get("prompt_key")
-        for _ in range(20):
+        for _ in range(wait_secs):
             time.sleep(1)
             pane = _capture(run, name, 40)
             st = _boot_state(pane, kind)
@@ -749,16 +878,22 @@ def cc_start(node_ip: str, name: str = None, cwd: str = "~", role: str = "",
                     time.sleep(2)
                 continue  # popup on screen → not ready (passed or surfaced), keep waiting
             if st == "ready":
-                _register_session(name, node_ip, cwd, role, kind)
-                return {"ok": True, "name": name, "node": node_ip, "node_ip": node_ip,
-                        "cwd": cwd, "role": role, "kind": kind, "state": "ready"}
+                _register_session(name, node_ip, cwd, role, kind, notify_mailbox=notify_mailbox)
+                out = {"ok": True, "name": name, "node": node_ip, "node_ip": node_ip,
+                       "cwd": cwd, "role": role, "kind": kind, "state": "ready"}
+                if notify_mailbox:
+                    out["notify_mailbox"] = notify_mailbox
+                return out
 
         # started but readiness unconfirmed (still booting, or a popup we won't auto-pass) —
         # register anyway and surface the current pane so the caller can see what it's stuck on.
-        _register_session(name, node_ip, cwd, role, kind)
-        return {"ok": True, "name": name, "node": node_ip, "node_ip": node_ip,
-                "cwd": cwd, "role": role, "kind": kind, "state": "started_unconfirmed",
-                "pane": _clean(_capture(run, name, 40))}
+        _register_session(name, node_ip, cwd, role, kind, notify_mailbox=notify_mailbox)
+        out = {"ok": True, "name": name, "node": node_ip, "node_ip": node_ip,
+               "cwd": cwd, "role": role, "kind": kind, "state": "started_unconfirmed",
+               "pane": _clean(_capture(run, name, 40))}
+        if notify_mailbox:
+            out["notify_mailbox"] = notify_mailbox
+        return out
 
 
 def cc_send(node_ip: str, name: str, message: str, wait: bool = False,

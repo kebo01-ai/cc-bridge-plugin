@@ -2,7 +2,7 @@
 """cc-mcp — Streamable-HTTP MCP server exposing CC Bridge over loopd + sqlite mailbox.
 
 Two tool groups on one server:
-  - bridge (loopd):       cc_send / cc_read / cc_list / cc_status / cc_keys / cc_stop -> drives worker tmux
+  - bridge (loopd):       cc_start / cc_send / cc_read / cc_list / cc_status / cc_keys / cc_stop -> drives worker tmux
   - mailbox (sqlite):     cc_register / cc_post / cc_inbox / ...                      -> agent-to-agent channel
 
 Deploy on the Loop Head. Remote Claude / Codex / Antigravity clients point MCP config at
@@ -12,11 +12,15 @@ Run:
   CC_MCP_TOKEN=xxx python mcp/server.py --host 0.0.0.0 --port 8765
 """
 import argparse
+import asyncio
 import contextlib
+import hashlib
 import hmac
+import json
 import logging
 import os
 import sys
+import time
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
@@ -32,10 +36,109 @@ from mcp.server.transport_security import TransportSecuritySettings  # noqa: E40
 CONFIG = {"token": None, "allowed_hosts": None}
 
 
+def _watchdog_tick() -> None:
+    """One synchronous watchdog pass: check watched sessions and post exited/node_offline events."""
+    cc_bridge = bridge_tools.cc_bridge
+    if cc_bridge is None:
+        return
+    watched = cc_bridge.list_watched_sessions()
+    if not watched:
+        return
+    uptime = cc_bridge.loopd_uptime_sec()
+    if uptime is None or uptime < 60:
+        return
+    live_ips = cc_bridge._live_node_ips_or_none()
+    if live_ips is None:
+        return
+
+    for item in watched:
+        ip = item["node_ip"]
+        name = item["name"]
+        mb = item["notify_mailbox"]
+        kind = item["kind"]
+        miss = item["miss_streak"]
+        sent = item["exited_sent"]
+
+        event_name = None
+        term_reason = None
+        if ip not in live_ips:
+            event_name = "node_offline"
+            term_reason = "NODE_OFFLINE"
+        else:
+            st = cc_bridge.cc_status(ip, name)
+            if not st.get("ok"):
+                continue
+            if not st.get("tmux"):
+                event_name = "exited"
+                term_reason = "TMUX_GONE"
+            elif not st.get("claude"):
+                event_name = "exited"
+                term_reason = "PROCESS_DEAD"
+
+        if event_name is None:
+            if miss != 0 or sent:
+                cc_bridge.mark_watch_state(ip, name, miss_streak=0, exited_sent=False)
+            continue
+
+        new_miss = miss + 1
+        if sent:
+            continue
+        if new_miss < 2:
+            cc_bridge.mark_watch_state(ip, name, miss_streak=new_miss, exited_sent=False)
+            continue
+
+        now = int(time.time())
+        ev_id = hashlib.sha256(f"{event_name}:{ip}:{name}:{now // 300}".encode()).hexdigest()[:16]
+        payload = {
+            "type": "cc_session_event",
+            "event": event_name,
+            "event_id": ev_id,
+            "node_ip": ip,
+            "session": name,
+            "kind": kind,
+            "conv_id": "",
+            "termination_reason": term_reason,
+            "ts": now,
+        }
+        try:
+            mailbox.register(mb)
+            mailbox.post(
+                to=mb,
+                body=json.dumps(payload, ensure_ascii=False),
+                sender=f"cc-watchdog.{name}",
+                kind="update",
+                requires_reply=False,
+                wake=True,
+                idempotency_key=f"wd-{ev_id}",
+            )
+            cc_bridge.mark_watch_state(ip, name, miss_streak=new_miss, exited_sent=True)
+        except Exception as exc:
+            print(f"[cc-mcp] watchdog notify error for {ip}/{name} -> {mb}: {exc!r}", flush=True)
+
+
+async def _watchdog_loop(interval: float) -> None:
+    while True:
+        try:
+            await asyncio.sleep(interval)
+            await asyncio.to_thread(_watchdog_tick)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            print(f"[cc-mcp] watchdog loop error: {exc!r}", flush=True)
+
+
 @contextlib.asynccontextmanager
 async def lifespan(_server: "MCPServer"):
     print("[cc-mcp] bridge (loopd) and mailbox live", flush=True)
-    yield
+    interval = float(os.environ.get("CC_WATCHDOG_INTERVAL", "20"))
+    task = asyncio.create_task(_watchdog_loop(interval)) if interval > 0 else None
+    try:
+        yield
+    finally:
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
 
 def build_mcp() -> "MCPServer":
@@ -46,11 +149,13 @@ def build_mcp() -> "MCPServer":
         lifespan=lifespan,
     )
     # bridge group (loopd -> tmux)
+    mcp.add_tool(bridge_tools.cc_start)
     mcp.add_tool(bridge_tools.cc_send)
     mcp.add_tool(bridge_tools.cc_read)
     mcp.add_tool(bridge_tools.cc_list)
     mcp.add_tool(bridge_tools.cc_status)
     mcp.add_tool(bridge_tools.cc_keys)
+    mcp.add_tool(bridge_tools.cc_watch_bind)
     mcp.add_tool(bridge_tools.cc_stop)
     # mailbox group (sqlite); rename to cc_* for a clean tool namespace
     mcp.add_tool(mailbox.register, name="cc_register",

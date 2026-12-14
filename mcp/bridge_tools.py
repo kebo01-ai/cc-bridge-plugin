@@ -57,6 +57,36 @@ def _enrich(res: dict, node_ip: str) -> dict:
     return res
 
 
+def cc_start(
+    node_ip: str,
+    session: str,
+    cwd: str = "~",
+    kind: str = "antigravity",
+    role: str = "",
+    wait_timeout: int = 15,
+    notify_mailbox: str = "",
+) -> dict:
+    """Start a persistent tmux CLI session (antigravity/agy | claude | codex) on `node_ip` via loopd.
+
+    Registers the session in Head sessions.json and waits up to `wait_timeout` seconds for READY.
+    If not confirmed ready (e.g. OAuth/trust popup), returns state='started_unconfirmed' with the
+    current pane snapshot so the caller can inspect or drive it with cc_keys.
+    """
+    return _enrich(
+        _guard(
+            "cc_start",
+            node_ip,
+            session,
+            cwd=cwd,
+            role=role,
+            kind=kind,
+            wait_timeout=wait_timeout,
+            notify_mailbox=notify_mailbox,
+        ),
+        node_ip,
+    )
+
+
 def cc_send(node_ip: str, session: str, message: str, wait: bool = True, timeout: int = 600) -> dict:
     """Send a message to a running CC session's tmux and (by default) wait until it goes idle."""
     return _enrich(_guard("cc_send", node_ip, session, message, wait=wait, timeout=timeout), node_ip)
@@ -84,6 +114,16 @@ def cc_keys(node_ip: str, session: str, key: str) -> dict:
     or send a bare Enter — things cc_send (which types text) can't do.
     """
     return _enrich(_guard("cc_keys", node_ip, session, key), node_ip)
+
+
+def cc_watch_bind(node_ip: str, session: str, notify_mailbox: str = "") -> dict:
+    """Bind or unbind a session's lifecycle transition events (idle/exited/node_offline) to a mailbox.
+
+    Pass a non-empty `notify_mailbox` (e.g. 'kebo03-brain') to receive automatic cc_post updates
+    when the session transitions busy->idle (via Stop hook) or exits unexpectedly (via watchdog).
+    Pass notify_mailbox='' to unbind.
+    """
+    return _enrich(_guard("cc_watch_bind", node_ip, session, notify_mailbox=notify_mailbox), node_ip)
 
 
 def cc_stop(node_ip: str, session: str) -> dict:
