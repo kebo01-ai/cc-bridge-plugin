@@ -19,6 +19,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import sys
 import time
 
@@ -58,6 +59,12 @@ def _watchdog_tick() -> None:
         kind = item["kind"]
         miss = item["miss_streak"]
         sent = item["exited_sent"]
+        created_at = item.get("created_at") or ""
+
+        # Once exited/node_offline has been emitted, stop polling this dead entry until
+        # cc_start or cc_watch_bind recreates/rebinds it (which resets exited_sent=False).
+        if sent:
+            continue
 
         event_name = None
         term_reason = None
@@ -65,7 +72,11 @@ def _watchdog_tick() -> None:
             event_name = "node_offline"
             term_reason = "NODE_OFFLINE"
         else:
-            st = cc_bridge.cc_status(ip, name)
+            try:
+                st = cc_bridge.cc_status(ip, name)
+            except Exception as exc:
+                print(f"[cc-mcp] watchdog status probe failed for {ip}/{name}: {exc!r}", flush=True)
+                continue
             if not st.get("ok"):
                 continue
             if not st.get("tmux"):
@@ -76,19 +87,19 @@ def _watchdog_tick() -> None:
                 term_reason = "PROCESS_DEAD"
 
         if event_name is None:
-            if miss != 0 or sent:
+            if miss != 0:
                 cc_bridge.mark_watch_state(ip, name, miss_streak=0, exited_sent=False)
             continue
 
         new_miss = miss + 1
-        if sent:
-            continue
         if new_miss < 2:
             cc_bridge.mark_watch_state(ip, name, miss_streak=new_miss, exited_sent=False)
             continue
 
-        now = int(time.time())
-        ev_id = hashlib.sha256(f"{event_name}:{ip}:{name}:{now // 300}".encode()).hexdigest()[:16]
+        bucket_ts = (int(time.time()) // 300) * 300
+        ev_id = hashlib.sha256(
+            f"{event_name}:{ip}:{name}:{created_at}:{bucket_ts}".encode()
+        ).hexdigest()[:16]
         payload = {
             "type": "cc_session_event",
             "event": event_name,
@@ -98,14 +109,14 @@ def _watchdog_tick() -> None:
             "kind": kind,
             "conv_id": "",
             "termination_reason": term_reason,
-            "ts": now,
+            "ts": bucket_ts,
         }
+        sender = re.sub(r"[^a-zA-Z0-9_.-]", "_", f"cc-watchdog.{name}")[:64]
         try:
-            mailbox.register(mb)
             mailbox.post(
                 to=mb,
                 body=json.dumps(payload, ensure_ascii=False),
-                sender=f"cc-watchdog.{name}",
+                sender=sender,
                 kind="update",
                 requires_reply=False,
                 wake=True,

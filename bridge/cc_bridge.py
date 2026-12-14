@@ -388,11 +388,21 @@ def _registry_txn():
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
+MAILBOX_NAME_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,64}$")
+
+
+def _validate_notify_mailbox(mb: str) -> str:
+    mb = (mb or "").strip()
+    if mb and not MAILBOX_NAME_RE.fullmatch(mb):
+        raise ValueError(f"invalid notify_mailbox {mb!r} (alphanumeric . _ - only, max 64)")
+    return mb
+
+
 def _register_session(name: str, node_ip: str, cwd: str, role: str = "", kind: str = DEFAULT_KIND,
                       notify_mailbox: str = ""):
     """Register a session in the registry (avoiding cross-node collision when two nodes share a session name)."""
     kind = _normalize_kind(kind)
-    notify_mailbox = (notify_mailbox or "").strip()
+    notify_mailbox = _validate_notify_mailbox(notify_mailbox)
     with _registry_txn():
         registry = _load_registry()
         entry = {
@@ -405,11 +415,15 @@ def _register_session(name: str, node_ip: str, cwd: str, role: str = "", kind: s
         if notify_mailbox:
             entry["notify_mailbox"] = notify_mailbox
             entry["notify_exited_sent"] = False
-        existing = registry.get(name)
-        if isinstance(existing, dict) and existing.get("node_ip") and existing.get("node_ip") != node_ip:
-            registry[f"{node_ip}/{name}"] = entry
-        else:
-            registry[name] = entry
+            entry["notify_miss_streak"] = 0
+        key = _registry_key_for(registry, name, node_ip)
+        # Clean any stale duplicate key belonging to the same (node_ip, name).
+        scoped = f"{node_ip}/{name}"
+        if key == scoped:
+            existing_plain = registry.get(name)
+            if isinstance(existing_plain, dict) and existing_plain.get("node_ip") == node_ip:
+                registry.pop(name, None)
+        registry[key] = entry
         _save_registry(registry)
 
 
@@ -447,7 +461,10 @@ def cc_watch_bind(node_ip: str, name: str, notify_mailbox: str = "") -> dict:
     """Bind (or unbind when notify_mailbox='') a session's transition events to a mailbox."""
     run = _run_fn(node_ip)
     name = _norm_name(name)
-    mb = (notify_mailbox or "").strip()
+    try:
+        mb = _validate_notify_mailbox(notify_mailbox)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc), "name": name}
     if not _has_session(run, name):
         return {"ok": False, "error": f"Session '{name}' not found on {node_ip}", "name": name}
 
@@ -504,6 +521,7 @@ def list_watched_sessions() -> list[dict]:
             "node_ip": ip,
             "kind": _normalize_kind(ent.get("kind") or DEFAULT_KIND),
             "notify_mailbox": mb,
+            "created_at": str(ent.get("created_at") or ""),
             "exited_sent": bool(ent.get("notify_exited_sent", False)),
             "miss_streak": int(ent.get("notify_miss_streak", 0) or 0),
         })
@@ -831,12 +849,15 @@ def cc_start(node_ip: str, name: str = None, cwd: str = "~", role: str = "",
     """
     run = _run_fn(node_ip)
     kind = _normalize_kind(kind)
-    notify_mailbox = (notify_mailbox or "").strip()
     wait_secs = max(0, min(int(wait_timeout if wait_timeout is not None else 15), 60))
     if name is None:
         name = f"cc-{int(time.time()) % 100000}"
     else:
         name = _norm_name(name)
+    try:
+        notify_mailbox = _validate_notify_mailbox(notify_mailbox)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc), "name": name}
 
     with session_lock(node_ip, name):
         if _has_session(run, name):
