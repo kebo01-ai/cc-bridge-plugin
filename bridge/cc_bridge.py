@@ -109,7 +109,7 @@ AGY_PROMPT_MARKERS = (
 )
 DEFAULT_AGY_PROXY = "http://agent.baidu.com:8891"
 DEFAULT_AGY_NO_PROXY = (
-    "10.24.21.165,10.12.202.11,10.12.214.83,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,"
+    "10.24.21.165,10.12.202.11,10.12.214.83,10.0.0.0/8,11.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,"
     "127.0.0.1,localhost,.baidu-int.com,.baidu.com,*.baidu-int.com,*.baidu.com,baidubce.com,bj.bcebos.com"
 )
 
