@@ -202,9 +202,13 @@ def build_mcp() -> "MCPServer":
     mcp.add_tool(board.board_read, name="board_read",
                  description="Read collaboration board messages by cursor (since_seq) or explicit seqs; "
                              "when `me` is provided, atomically advances board_members.last_read_seq.")
+    mcp.add_tool(board.board_wait, name="board_wait",
+                 description="Zero-CPU Condition-backed blocking wait (timeout_s<=60) for new collaboration board "
+                             "messages mentioning `me` (or all/eval_result/breaker/done). Supports expected_epoch "
+                             "reset detection and atomically advances last_read_seq.")
     mcp.add_tool(board.board_roster, name="board_roster",
-                 description="Get, join, or update collaboration board roster members, member states "
-                             "(active/latched/blocked_on_human), board title, and goal.")
+                 description="Get, join, update, or set_plan on collaboration board roster members, member states "
+                             "(active/working/latched/blocked_on_human), board title, and structured goal/plan.")
     return mcp
 
 
@@ -264,6 +268,60 @@ async def _http_board_read(request: Request) -> JSONResponse:
         return _json_error(500, f"{type(exc).__name__}: {exc}")
 
 
+async def _http_board_wait(request: Request) -> JSONResponse:
+    board_id = request.path_params["board_id"]
+    q = request.query_params
+    try:
+        me = (q.get("me") or "").strip()
+        if not me:
+            return _json_error(400, "me query parameter is required")
+        since_seq = int(q.get("since_seq", "0") or "0")
+        raw_mo = (q.get("mentions_only", "1") or "1").strip().lower()
+        mentions_only = raw_mo not in ("0", "false", "no")
+        timeout_s = int(q.get("timeout_s", "30") or "30")
+        expected_epoch = q.get("expected_epoch") or None
+        res = await asyncio.to_thread(
+            board.board_wait,
+            board_id=board_id,
+            me=me,
+            since_seq=since_seq,
+            mentions_only=mentions_only,
+            timeout_s=timeout_s,
+            expected_epoch=expected_epoch,
+        )
+        return JSONResponse(res, status_code=200)
+    except ValueError as exc:
+        return _json_error(400, str(exc))
+    except Exception as exc:
+        return _json_error(500, f"{type(exc).__name__}: {exc}")
+
+
+async def _http_board_member_state(request: Request) -> JSONResponse:
+    try:
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            return _json_error(400, "JSON object body required")
+    except Exception as exc:
+        return _json_error(400, f"invalid JSON: {exc}")
+
+    try:
+        res = await asyncio.to_thread(
+            board.board_member_state,
+            state=payload.get("state", ""),
+            mailbox_name=payload.get("mailbox_name", ""),
+            session_name=payload.get("session_name", ""),
+            board_id=payload.get("board_id", ""),
+            reason=payload.get("reason", ""),
+            escalate_text=payload.get("escalate_text", ""),
+            only_if_blocked=bool(payload.get("only_if_blocked", False)),
+        )
+        return JSONResponse(res, status_code=200)
+    except ValueError as exc:
+        return _json_error(400, str(exc))
+    except Exception as exc:
+        return _json_error(500, f"{type(exc).__name__}: {exc}")
+
+
 async def _http_board_roster(request: Request) -> JSONResponse:
     board_id = request.path_params["board_id"]
     if request.method == "GET":
@@ -292,6 +350,7 @@ async def _http_board_roster(request: Request) -> JSONResponse:
             state=payload.get("state", ""),
             title=payload.get("title", None),
             goal=payload.get("goal", None),
+            sender=payload.get("sender", ""),
         )
         return JSONResponse(res, status_code=200)
     except ValueError as exc:
@@ -310,7 +369,10 @@ def build_http_app(token: str | None = None, transport_security: TransportSecuri
         transport_security=transport_security,
     )
     # Register isomorphic HTTP board endpoints behind the exact same BearerAuth middleware.
+    # Static /member-state route MUST come before /{board_id} wildcard route!
+    starlette_app.add_route("/api/boards/member-state", _http_board_member_state, methods=["POST"])
     starlette_app.add_route("/api/boards/{board_id}/post", _http_board_post, methods=["POST"])
+    starlette_app.add_route("/api/boards/{board_id}/wait", _http_board_wait, methods=["GET"])
     starlette_app.add_route("/api/boards/{board_id}/roster", _http_board_roster, methods=["GET", "POST"])
     starlette_app.add_route("/api/boards/{board_id}", _http_board_read, methods=["GET"])
     return BearerAuth(starlette_app, token)

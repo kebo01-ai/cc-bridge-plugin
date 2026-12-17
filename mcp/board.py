@@ -10,6 +10,7 @@ needed. Implements:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -47,6 +48,21 @@ DOORBELL_MAX_CHARS = 800
 
 _board_init_lock = threading.Lock()
 _board_initialized_key = None
+_board_conditions = [threading.Condition() for _ in range(64)]
+
+WAIT_ALWAYS_KINDS = frozenset({"eval_result", "breaker", "done"})
+MAX_BOARD_WAIT_S = 60
+
+
+def _board_condition(board_id: str) -> threading.Condition:
+    idx = int(hashlib.sha256(board_id.encode("utf-8")).hexdigest()[:8], 16) % len(_board_conditions)
+    return _board_conditions[idx]
+
+
+def _notify_board(board_id: str) -> None:
+    cond = _board_condition(board_id)
+    with cond:
+        cond.notify_all()
 
 
 def _default_probe_session(node_ip: str, session_name: str) -> dict:
@@ -95,6 +111,7 @@ def _ensure_schema(conn) -> None:
                 title TEXT NOT NULL DEFAULT '',
                 goal_json TEXT NOT NULL DEFAULT '{}',
                 head_seq INTEGER NOT NULL DEFAULT 0,
+                plan_reset_seq INTEGER NOT NULL DEFAULT 0,
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL
             );
@@ -151,6 +168,9 @@ def _ensure_schema(conn) -> None:
             CREATE INDEX IF NOT EXISTS idx_board_wakes_run
                 ON board_wakes(board_id, run_id, iter_num);
         """)
+        board_cols = {r[1] for r in conn.execute("PRAGMA table_info(boards)")}
+        if "plan_reset_seq" not in board_cols:
+            conn.execute("ALTER TABLE boards ADD COLUMN plan_reset_seq INTEGER NOT NULL DEFAULT 0")
         conn.commit()
         _board_initialized_key = mailbox._db_identity(mailbox.DB_PATH)
 
@@ -367,7 +387,10 @@ def _last_reset_seq(conn, board_id: str, members_by_handle: dict[str, dict]) -> 
         f"WHERE board_id=? AND (kind='breaker' OR sender IN ({placeholders}))",
         [board_id, *sorted(reset_handles)],
     ).fetchone()
-    return int(row[0]) if row else 0
+    msg_reset = int(row[0]) if row else 0
+    brow = conn.execute("SELECT plan_reset_seq FROM boards WHERE board_id=?", (board_id,)).fetchone()
+    plan_reset = int(brow["plan_reset_seq"]) if (brow and brow["plan_reset_seq"]) else 0
+    return max(msg_reset, plan_reset)
 
 
 def _pair_ping_pong_hops(conn, board_id: str, a: str, b: str, after_seq: int) -> int:
@@ -455,19 +478,23 @@ def board_roster(
     state: str = "",
     title: str | None = None,
     goal: dict | None = None,
+    sender: str = "",
 ) -> dict:
-    """Inspect or register/update collaboration board roster, member state, title, and goal."""
+    """Inspect or register/update collaboration board roster, member state, title, and goal/plan."""
     _valid_board_id(board_id)
-    if action not in ("get", "join", "update"):
-        raise ValueError("action must be one of: get, join, update")
+    if action not in ("get", "join", "update", "set_plan"):
+        raise ValueError("action must be one of: get, join, update, set_plan")
     if handle:
         _valid_handle(handle, "handle")
+    if sender:
+        _valid_handle(sender, "sender")
     if mailbox_name:
         mailbox._valid_name(mailbox_name)
     if goal is not None and not isinstance(goal, dict):
         raise ValueError("goal must be a JSON object")
 
     now = time.time()
+    notify_board_after = False
     with mailbox._db() as conn:
         _ensure_schema(conn)
         if action == "get":
@@ -494,14 +521,27 @@ def board_roster(
 
         conn.execute("BEGIN IMMEDIATE")
         b = _ensure_board_row(conn, board_id, now)
-        new_title = b["title"] if title is None else str(title)
-        new_goal_json = b["goal_json"] if goal is None else json.dumps(goal, ensure_ascii=False)
-        conn.execute(
-            "UPDATE boards SET title=?, goal_json=?, updated_at=? WHERE board_id=?",
-            (new_title, new_goal_json, now, board_id),
-        )
+        if action == "set_plan":
+            new_title = b["title"] if title is None else str(title)
+            if title is None and isinstance(goal, dict) and isinstance(goal.get("title"), str) and goal.get("title"):
+                new_title = str(goal["title"])
+            new_goal_json = b["goal_json"] if goal is None else json.dumps(goal, ensure_ascii=False)
+            # Reset pair ping-pong depth up to current head_seq (same checkpoint semantics as referee/human).
+            conn.execute(
+                "UPDATE boards SET title=?, goal_json=?, plan_reset_seq=MAX(plan_reset_seq, head_seq), "
+                "updated_at=? WHERE board_id=?",
+                (new_title, new_goal_json, now, board_id),
+            )
+            notify_board_after = True
+        else:
+            new_title = b["title"] if title is None else str(title)
+            new_goal_json = b["goal_json"] if goal is None else json.dumps(goal, ensure_ascii=False)
+            conn.execute(
+                "UPDATE boards SET title=?, goal_json=?, updated_at=? WHERE board_id=?",
+                (new_title, new_goal_json, now, board_id),
+            )
 
-        if handle:
+        if handle and action != "set_plan":
             existing = conn.execute(
                 "SELECT * FROM board_members WHERE board_id=? AND handle=?",
                 (board_id, handle),
@@ -549,6 +589,9 @@ def board_roster(
         brow = conn.execute("SELECT * FROM boards WHERE board_id=?", (board_id,)).fetchone()
         members = _list_members(conn, board_id)
 
+    if notify_board_after:
+        _notify_board(board_id)
+
     return {
         "ok": True,
         "board_id": board_id,
@@ -558,6 +601,245 @@ def board_roster(
         "goal": _parse_json_obj(brow["goal_json"]),
         "members": members,
     }
+
+
+def _match_wait_messages(messages: list[dict], me: str, mentions_only: bool) -> list[dict]:
+    out: list[dict] = []
+    for m in messages:
+        if m["sender"] == me:
+            continue
+        if not mentions_only:
+            out.append(m)
+            continue
+        mentions = m.get("mentions") or []
+        if me in mentions or "all" in mentions or m.get("kind") in WAIT_ALWAYS_KINDS:
+            out.append(m)
+    return out
+
+
+def _advance_member_read(conn, board_id: str, me: str, max_seq: int, now: float) -> None:
+    if not me or max_seq <= 0:
+        return
+    conn.execute(
+        "UPDATE board_members SET last_read_seq=MAX(last_read_seq, ?), updated_at=? "
+        "WHERE board_id=? AND handle=?",
+        (max_seq, now, board_id, me),
+    )
+    mrow = conn.execute(
+        "SELECT mailbox_name FROM board_members WHERE board_id=? AND handle=?",
+        (board_id, me),
+    ).fetchone()
+    mb_target = (mrow["mailbox_name"] if mrow and mrow["mailbox_name"] else me)
+    try:
+        canonical = mailbox._resolve(conn, mb_target)
+        conn.execute(
+            "UPDATE messages SET read=1, fetched_at=COALESCE(fetched_at, ?), "
+            "delivered_at=COALESCE(delivered_at, ?) "
+            "WHERE recipient=? AND topic_id=? AND kind='board_mention' "
+            "AND COALESCE(reply_to, 0)<=? AND fetched_at IS NULL",
+            (now, now, canonical, f"board:{board_id}", max_seq),
+        )
+    except ValueError:
+        pass
+
+
+def board_wait(
+    board_id: str,
+    me: str,
+    since_seq: int = 0,
+    mentions_only: bool = True,
+    timeout_s: int = 60,
+    expected_epoch: str | None = None,
+) -> dict:
+    """Zero-CPU Condition-backed blocking wait for new board messages matching `me`."""
+    _valid_board_id(board_id)
+    _valid_handle(me, "me")
+    since_seq = max(0, int(since_seq or 0))
+    timeout_s = max(1, min(MAX_BOARD_WAIT_S, int(timeout_s if timeout_s is not None else MAX_BOARD_WAIT_S)))
+    mentions_only = bool(mentions_only)
+    exp_epoch = str(expected_epoch).strip() if expected_epoch else ""
+
+    deadline = time.monotonic() + timeout_s
+    cond = _board_condition(board_id)
+
+    def _check_once():
+        with mailbox._db() as conn:
+            _ensure_schema(conn)
+            brow = conn.execute("SELECT * FROM boards WHERE board_id=?", (board_id,)).fetchone()
+            if not brow:
+                return False, False, "", 0, []
+            cur_epoch = brow["epoch"]
+            head_seq = int(brow["head_seq"])
+            epoch_changed = bool(exp_epoch and cur_epoch != exp_epoch)
+            eff_since = 0 if epoch_changed else since_seq
+            if head_seq <= eff_since and not epoch_changed:
+                return False, False, cur_epoch, head_seq, []
+
+            mrows = conn.execute(
+                "SELECT * FROM board_messages WHERE board_id=? AND seq>? ORDER BY seq ASC LIMIT 200",
+                (board_id, eff_since),
+            ).fetchall()
+            all_msgs = [_row_to_message(r) for r in mrows]
+            matched = _match_wait_messages(all_msgs, me, mentions_only)
+            if not matched and not epoch_changed:
+                return False, False, cur_epoch, head_seq, []
+
+            max_ret = max((m["seq"] for m in matched), default=0)
+            if max_ret > 0:
+                now = time.time()
+                conn.execute("BEGIN IMMEDIATE")
+                _advance_member_read(conn, board_id, me, max_ret, now)
+            return True, epoch_changed, cur_epoch, head_seq, matched
+
+    with cond:
+        while True:
+            woken, epoch_changed, cur_epoch, head_seq, matched = _check_once()
+            if woken:
+                return {
+                    "ok": True,
+                    "woken": True,
+                    "epoch_changed": epoch_changed,
+                    "board_id": board_id,
+                    "epoch": cur_epoch,
+                    "head_seq": head_seq,
+                    "messages": matched,
+                }
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {
+                    "ok": True,
+                    "woken": False,
+                    "epoch_changed": False,
+                    "board_id": board_id,
+                    "epoch": cur_epoch,
+                    "head_seq": head_seq,
+                    "messages": [],
+                }
+            cond.wait(min(5.0, remaining))
+
+
+def board_member_state(
+    state: str,
+    mailbox_name: str = "",
+    session_name: str = "",
+    board_id: str = "",
+    reason: str = "",
+    escalate_text: str = "",
+    only_if_blocked: bool = False,
+) -> dict:
+    """Batch-update a member's state across active boards (used by cc_agent Notification/recovery hooks).
+
+    When transitioning into `blocked_on_human`, pauses non-human wakes (via Rule f) and appends
+    a `kind='escalate'` alert mentioning `@pi` on each affected board.
+    """
+    state = str(state or "").strip().lower()
+    if not state or not re.fullmatch(r"[a-z0-9_-]{1,32}", state):
+        raise ValueError("invalid member state")
+    if board_id:
+        _valid_board_id(board_id)
+    if not mailbox_name and not session_name:
+        raise ValueError("mailbox_name or session_name is required")
+
+    now = time.time()
+    updated: list[dict] = []
+    notify_boards: list[str] = []
+    notify_mailboxes: list[str] = []
+
+    with mailbox._db() as conn:
+        _ensure_schema(conn)
+        conn.execute("BEGIN IMMEDIATE")
+
+        cand_mailboxes: list[str] = []
+        if mailbox_name:
+            try:
+                canon = mailbox._resolve(conn, mailbox_name)
+                cand_mailboxes = list(dict.fromkeys([mailbox_name, canon, *mailbox._addresses(conn, canon)]))
+            except ValueError:
+                cand_mailboxes = [mailbox_name]
+
+        where_parts = []
+        args: list = []
+        if cand_mailboxes:
+            where_parts.append("mailbox_name IN (" + ",".join("?" * len(cand_mailboxes)) + ")")
+            args.extend(cand_mailboxes)
+        if session_name:
+            where_parts.append("session_name=?")
+            args.append(session_name)
+
+        sql = "SELECT * FROM board_members WHERE (" + " OR ".join(where_parts) + ")"
+        if board_id:
+            sql += " AND board_id=?"
+            args.append(board_id)
+        rows = conn.execute(sql, args).fetchall()
+
+        for row in rows:
+            bid = row["board_id"]
+            handle = row["handle"]
+            prev_state = (row["state"] or "").lower()
+            if only_if_blocked and prev_state != "blocked_on_human":
+                continue
+            if prev_state == state:
+                updated.append({
+                    "board_id": bid, "handle": handle,
+                    "prev_state": prev_state, "state": state, "escalate_seq": None,
+                })
+                continue
+
+            conn.execute(
+                "UPDATE board_members SET state=?, updated_at=? WHERE board_id=? AND handle=?",
+                (state, now, bid, handle),
+            )
+            escalate_seq = None
+
+            if state == "blocked_on_human" and prev_state != "blocked_on_human":
+                b = _ensure_board_row(conn, bid, now)
+                escalate_seq = int(b["head_seq"]) + 1
+                msg_text = escalate_text or (
+                    f"[{handle}] 触发 {reason or 'permission_prompt'} 等待人工介入，"
+                    f"状态已切换为 blocked_on_human（暂停 Agent 自动唤醒）。@pi 请协助确认。"
+                )
+                conn.execute(
+                    "UPDATE boards SET head_seq=?, updated_at=? WHERE board_id=?",
+                    (escalate_seq, now, bid),
+                )
+                conn.execute(
+                    "INSERT INTO board_messages("
+                    "board_id, seq, sender, kind, text, mentions_json, meta_json, created_at"
+                    ") VALUES(?, ?, ?, 'escalate', ?, ?, ?, ?)",
+                    (
+                        bid,
+                        escalate_seq,
+                        handle,
+                        msg_text,
+                        json.dumps(["pi"]),
+                        json.dumps({"reason": reason or "permission_prompt", "member_state": state}, ensure_ascii=False),
+                        now,
+                    ),
+                )
+                members_by_handle = {m["handle"]: m for m in _list_members(conn, bid)}
+                pi_member = members_by_handle.get("pi")
+                pi_mb = (pi_member["mailbox_name"] if pi_member and pi_member["mailbox_name"] else "pi")
+                pi_since = int(pi_member["last_read_seq"]) if pi_member else 0
+                pi_agent = conn.execute("SELECT 1 FROM agents WHERE name=?", (pi_mb,)).fetchone()
+                if pi_member or pi_agent:
+                    _, pi_canon, _ = _upsert_doorbell(
+                        conn, bid, escalate_seq, handle, "escalate", "pi", pi_mb,
+                        pi_since, msg_text, now, wake=1, mark_handed_off=False,
+                    )
+                    notify_mailboxes.append(pi_canon)
+                notify_boards.append(bid)
+
+            updated.append({
+                "board_id": bid, "handle": handle,
+                "prev_state": prev_state, "state": state, "escalate_seq": escalate_seq,
+            })
+
+    for bid in dict.fromkeys(notify_boards):
+        _notify_board(bid)
+    for mb_name in dict.fromkeys(notify_mailboxes):
+        mailbox._notify(mb_name)
+
+    return {"ok": True, "updated": updated}
 
 
 def board_read(
@@ -978,7 +1260,8 @@ def board_post(
                     )
                     wake_modes[t] = "skipped:offline"
 
-    # Phase C (STRICTLY AFTER COMMIT): fire mailbox condition notifications & async cc_send threads.
+    # Phase C (STRICTLY AFTER COMMIT): fire board + mailbox condition notifications & async cc_send threads.
+    _notify_board(board_id)
     for mb_name in dict.fromkeys(notify_mailboxes):
         mailbox._notify(mb_name)
     for node_ip, session_name, doorbell_body, target_handle in cc_send_jobs:
