@@ -28,10 +28,12 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import mailbox  # noqa: E402
-
+import board  # noqa: E402
 import bridge_tools  # noqa: E402
 from mcp.server.mcpserver import MCPServer  # noqa: E402  (mcp 2.x; FastMCP was renamed MCPServer)
 from mcp.server.transport_security import TransportSecuritySettings  # noqa: E402
+from starlette.requests import Request  # noqa: E402
+from starlette.responses import JSONResponse  # noqa: E402
 
 # Set by main() before the app is built.
 CONFIG = {"token": None, "allowed_hosts": None}
@@ -192,7 +194,126 @@ def build_mcp() -> "MCPServer":
                              "Receipts do not send another message or wake a peer.")
     mcp.add_tool(mailbox.delivery_status, name="cc_delivery_status",
                  description="Inspect message stages, timestamps and handoff latency without consuming messages.")
+    # board group (RSI-Swarm cross-engine collaboration board on shared sqlite WAL)
+    mcp.add_tool(board.board_post, name="board_post",
+                 description="Post a message to a collaboration board with explicit mentions, deterministic "
+                             "anti-ping-pong circuit breakers, coalesced mailbox doorbells, and 3-state wake dispatch "
+                             "(watch | busy_queued | async cc_send for idle watcherless sessions).")
+    mcp.add_tool(board.board_read, name="board_read",
+                 description="Read collaboration board messages by cursor (since_seq) or explicit seqs; "
+                             "when `me` is provided, atomically advances board_members.last_read_seq.")
+    mcp.add_tool(board.board_roster, name="board_roster",
+                 description="Get, join, or update collaboration board roster members, member states "
+                             "(active/latched/blocked_on_human), board title, and goal.")
     return mcp
+
+
+def _json_error(status: int, message: str) -> JSONResponse:
+    return JSONResponse({"ok": False, "error": message}, status_code=status)
+
+
+async def _http_board_post(request: Request) -> JSONResponse:
+    board_id = request.path_params["board_id"]
+    try:
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            return _json_error(400, "JSON object body required")
+    except Exception as exc:
+        return _json_error(400, f"invalid JSON: {exc}")
+
+    try:
+        res = await asyncio.to_thread(
+            board.board_post,
+            board_id=board_id,
+            sender=payload.get("sender", ""),
+            text=payload.get("text", ""),
+            kind=payload.get("kind", "chat"),
+            mentions=payload.get("mentions", None),
+            reply_to=payload.get("reply_to", None),
+            meta=payload.get("meta", None),
+            idempotency_key=payload.get("idempotency_key", None),
+        )
+        return JSONResponse(res, status_code=200)
+    except ValueError as exc:
+        return _json_error(400, str(exc))
+    except Exception as exc:
+        return _json_error(500, f"{type(exc).__name__}: {exc}")
+
+
+async def _http_board_read(request: Request) -> JSONResponse:
+    board_id = request.path_params["board_id"]
+    q = request.query_params
+    try:
+        since_seq = int(q.get("since_seq", "0") or "0")
+        limit = int(q.get("limit", "100") or "100")
+        seqs_raw = q.get("seqs", "")
+        seqs = [int(x.strip()) for x in seqs_raw.split(",") if x.strip()] if seqs_raw else None
+        me = q.get("me") or None
+        res = await asyncio.to_thread(
+            board.board_read,
+            board_id=board_id,
+            since_seq=since_seq,
+            limit=limit,
+            seqs=seqs,
+            me=me,
+        )
+        return JSONResponse(res, status_code=200)
+    except ValueError as exc:
+        return _json_error(400, str(exc))
+    except Exception as exc:
+        return _json_error(500, f"{type(exc).__name__}: {exc}")
+
+
+async def _http_board_roster(request: Request) -> JSONResponse:
+    board_id = request.path_params["board_id"]
+    if request.method == "GET":
+        payload = {"action": "get"}
+    else:
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                return _json_error(400, "JSON object body required")
+        except Exception as exc:
+            return _json_error(400, f"invalid JSON: {exc}")
+
+    try:
+        res = await asyncio.to_thread(
+            board.board_roster,
+            board_id=board_id,
+            action=payload.get("action", "get"),
+            handle=payload.get("handle", ""),
+            role=payload.get("role", ""),
+            engine=payload.get("engine", ""),
+            model=payload.get("model", ""),
+            mailbox_name=payload.get("mailbox_name", ""),
+            node_ip=payload.get("node_ip", ""),
+            session_name=payload.get("session_name", ""),
+            conv_id=payload.get("conv_id", ""),
+            state=payload.get("state", ""),
+            title=payload.get("title", None),
+            goal=payload.get("goal", None),
+        )
+        return JSONResponse(res, status_code=200)
+    except ValueError as exc:
+        return _json_error(400, str(exc))
+    except Exception as exc:
+        return _json_error(500, f"{type(exc).__name__}: {exc}")
+
+
+def build_http_app(token: str | None = None, transport_security: TransportSecuritySettings | None = None):
+    if transport_security is None:
+        transport_security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
+    starlette_app = build_mcp().streamable_http_app(
+        streamable_http_path="/mcp",
+        json_response=True,
+        stateless_http=True,
+        transport_security=transport_security,
+    )
+    # Register isomorphic HTTP board endpoints behind the exact same BearerAuth middleware.
+    starlette_app.add_route("/api/boards/{board_id}/post", _http_board_post, methods=["POST"])
+    starlette_app.add_route("/api/boards/{board_id}/roster", _http_board_roster, methods=["GET", "POST"])
+    starlette_app.add_route("/api/boards/{board_id}", _http_board_read, methods=["GET"])
+    return BearerAuth(starlette_app, token)
 
 
 class BearerAuth:
@@ -272,13 +393,7 @@ def main():
     else:
         sec = TransportSecuritySettings(enable_dns_rebinding_protection=False)
 
-    app = BearerAuth(
-        build_mcp().streamable_http_app(
-            streamable_http_path="/mcp", json_response=True, stateless_http=True,
-            transport_security=sec,
-        ),
-        CONFIG["token"],
-    )
+    app = build_http_app(CONFIG["token"], transport_security=sec)
     print(f"[cc-mcp] serving on http://{opt.host}:{opt.port}/mcp  (transport=loopd)", flush=True)
     mailbox.configure_logging()
     logging.getLogger("mcp").setLevel(logging.WARNING)

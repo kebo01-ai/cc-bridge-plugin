@@ -19,7 +19,10 @@ DB_PATH = os.path.expanduser(os.environ.get('CC_MCP_MAILBOX_DB', '~/.cc-bridge/m
 _NAME_RE = re.compile(r'^[a-zA-Z0-9_.-]{1,64}$')
 _init_lock = threading.Lock()
 _initialized = False
+_initialized_key = None
 _conditions = [threading.Condition() for _ in range(64)]
+_watchers_lock = threading.Lock()
+_active_watchers: dict[str, int] = {}
 MAX_WAIT_S = int(os.environ.get('CC_MCP_INBOX_MAX_WAIT', '120'))
 MAX_BODY_BYTES = 256 * 1024
 
@@ -34,14 +37,25 @@ def _now():
     return time.strftime('%Y-%m-%dT%H:%M:%S')
 
 
+def _db_identity(path: str):
+    abs_path = os.path.abspath(path)
+    try:
+        st = os.stat(abs_path)
+        return (abs_path, st.st_dev, st.st_ino)
+    except OSError:
+        return (abs_path, None, None)
+
+
 def _connect():
-    global _initialized
-    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=10, check_same_thread=False)
+    global _initialized, _initialized_key
+    abs_path = os.path.abspath(DB_PATH)
+    os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+    conn = sqlite3.connect(abs_path, timeout=10, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute('PRAGMA busy_timeout=5000')
     with _init_lock:
-        if not _initialized:
+        cur_key = _db_identity(abs_path)
+        if not _initialized or _initialized_key != cur_key or cur_key[2] is None:
             conn.execute('PRAGMA journal_mode=WAL')
             conn.executescript('''
                 CREATE TABLE IF NOT EXISTS agents(name TEXT PRIMARY KEY, registered_at TEXT, last_seen TEXT);
@@ -62,7 +76,8 @@ def _connect():
                 'messages': {'topic_id': 'TEXT', 'reply_to': 'INTEGER', 'kind': "TEXT NOT NULL DEFAULT 'message'",
                              'requires_reply': 'INTEGER', 'wake': 'INTEGER NOT NULL DEFAULT 1',
                              'idempotency_key': 'TEXT', 'created_at': 'REAL', 'delivered_at': 'REAL',
-                             'fetched_at': 'REAL', 'acknowledged_at': 'REAL', 'completed_at': 'REAL'},
+                             'fetched_at': 'REAL', 'acknowledged_at': 'REAL', 'completed_at': 'REAL',
+                             'expires_at': 'REAL'},
             }
             for table, fields in columns.items():
                 present = {r[1] for r in conn.execute('PRAGMA table_info(' + table + ')')}
@@ -73,7 +88,23 @@ def _connect():
                          "ON messages(recipient,COALESCE(sender,''),idempotency_key) WHERE idempotency_key IS NOT NULL")
             conn.commit()
             _initialized = True
+            _initialized_key = _db_identity(abs_path)
     return conn
+
+
+def has_active_watcher(conn, name: str) -> bool:
+    """Return True if `name` has an active long-poll watcher or an unexpired watching lease."""
+    if not name:
+        return False
+    try:
+        canonical = _resolve(conn, name)
+    except ValueError:
+        return False
+    with _watchers_lock:
+        if _active_watchers.get(canonical, 0) > 0:
+            return True
+    row = conn.execute('SELECT lease_until, receiver_state FROM agents WHERE name=?', (canonical,)).fetchone()
+    return bool(row and row['lease_until'] > time.time() and row['receiver_state'] == 'watching')
 
 
 @contextlib.contextmanager
@@ -330,7 +361,8 @@ def _fetch(me, since_id, conn=None, mark_read=True, pending_only=False, auto_onl
         q = 'SELECT * FROM messages WHERE recipient IN (' + ','.join('?' * len(addresses)) + ')'
         args = list(addresses)
         if pending_only:
-            q += ' AND delivered_at IS NULL AND read=0 AND acknowledged_at IS NULL AND completed_at IS NULL'
+            q += ' AND delivered_at IS NULL AND read=0 AND acknowledged_at IS NULL AND completed_at IS NULL AND (expires_at IS NULL OR expires_at>?)'
+            args.append(time.time())
         else:
             q += ' AND id>?'; args.append(since_id)
         if auto_only:
@@ -376,16 +408,28 @@ def _poll(me, since_id, wait, timeout, mark_read, pending_only=False, auto_only=
     # Release the SQLite connection before sleeping on condition.wait so long polls
     # never block WAL checkpointing or hold open transactions across 120s waits.
     condition = _condition(canonical)
-    with condition:
-        while True:
-            with _db() as c:
-                if instance_id:
-                    row = c.execute('SELECT instance_id FROM agents WHERE name=?', (canonical,)).fetchone()
-                    if not row or row[0] != instance_id:
-                        raise ValueError('stale receiver instance')
-                msgs = _fetch(me, since_id, c, mark_read, pending_only, auto_only, limit)
-            if msgs or not wait or time.monotonic() >= deadline:
-                return {'ok': True, 'me': canonical, 'messages': msgs,
-                        'cursor': max(since_id, msgs[-1]['id']) if msgs else since_id,
-                        'waited': round(time.monotonic() - started, 3), 'protocol': 2}
-            condition.wait(min(5, max(0, deadline - time.monotonic())))
+    if wait:
+        with _watchers_lock:
+            _active_watchers[canonical] = _active_watchers.get(canonical, 0) + 1
+    try:
+        with condition:
+            while True:
+                with _db() as c:
+                    if instance_id:
+                        row = c.execute('SELECT instance_id FROM agents WHERE name=?', (canonical,)).fetchone()
+                        if not row or row[0] != instance_id:
+                            raise ValueError('stale receiver instance')
+                    msgs = _fetch(me, since_id, c, mark_read, pending_only, auto_only, limit)
+                if msgs or not wait or time.monotonic() >= deadline:
+                    return {'ok': True, 'me': canonical, 'messages': msgs,
+                            'cursor': max(since_id, msgs[-1]['id']) if msgs else since_id,
+                            'waited': round(time.monotonic() - started, 3), 'protocol': 2}
+                condition.wait(min(5, max(0, deadline - time.monotonic())))
+    finally:
+        if wait:
+            with _watchers_lock:
+                cur = _active_watchers.get(canonical, 0) - 1
+                if cur <= 0:
+                    _active_watchers.pop(canonical, None)
+                else:
+                    _active_watchers[canonical] = cur
