@@ -7,13 +7,17 @@ needed. Implements:
   - Atomic single-transaction writes (`head_seq++`, message insert, coalesced doorbell upsert)
   - Deterministic server-side anti-ping-pong circuit breakers
   - 3-state dual-path wake dispatch (`watch` | `busy_queued` | `cc_send` for idle watcherless agy/claude)
+  - Zero-thread-pinning async `board_wait_async` & lock-free-IO sync `board_wait`
 """
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import hashlib
 import json
 import logging
 import re
+import sys
 import threading
 import time
 import uuid
@@ -22,10 +26,17 @@ import bridge_tools
 import mailbox
 
 _logger = logging.getLogger("cc.board")
+if not _logger.handlers:
+    _handler = logging.StreamHandler(sys.stderr)
+    _handler.setFormatter(logging.Formatter("[cc-board] %(levelname)s %(message)s"))
+    _logger.addHandler(_handler)
+    _logger.setLevel(logging.INFO)
+    _logger.propagate = False
 
 _BOARD_ID_RE = re.compile(r"^[a-zA-Z0-9_.:-]{1,128}$")
 _HANDLE_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,64}$")
 _KIND_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+_STATE_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 _MENTION_RE = re.compile(r"(?<![a-zA-Z0-9_.-])@([a-zA-Z0-9_.-]{1,64})")
 _COALESCE_CNT_RE = re.compile(r"共\s*(\d+)\s*条合并")
 
@@ -35,6 +46,7 @@ HUMAN_ROLES = frozenset({"pi", "director", "human"})
 ALL_ALLOWED_SENDERS = frozenset({"pi", "director", "referee"})
 ALL_ALLOWED_ROLES = frozenset({"pi", "director", "referee"})
 RESET_ROLES = frozenset({"pi", "director", "referee", "human"})
+PLAN_ALLOWED_ROLES = frozenset({"pi", "director", "referee", "brain", "human"})
 BLOCKED_TARGET_STATES = frozenset({"latched", "blocked_on_human"})
 
 # Deterministic breaker thresholds (overrideable in unit tests if needed).
@@ -45,10 +57,19 @@ MIN_RING_INTERVAL_S = 30.0
 RUN_ITER_WAKE_MAX = 40
 DOORBELL_TTL_S = 1800.0
 DOORBELL_MAX_CHARS = 800
+BREAKER_MSG_COOLDOWN_S = 60.0
+PHASE_A_PROBE_TIMEOUT_S = 3.5
 
 _board_init_lock = threading.Lock()
 _board_initialized_key = None
 _board_conditions = [threading.Condition() for _ in range(64)]
+_board_gen_lock = threading.Lock()
+_board_gen: dict[str, int] = {}
+_async_waiters_lock = threading.Lock()
+_async_waiters: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = {}
+
+_cc_send_locks_guard = threading.Lock()
+_cc_send_locks: dict[tuple[str, str], threading.Lock] = {}
 
 WAIT_ALWAYS_KINDS = frozenset({"eval_result", "breaker", "done"})
 MAX_BOARD_WAIT_S = 60
@@ -59,10 +80,34 @@ def _board_condition(board_id: str) -> threading.Condition:
     return _board_conditions[idx]
 
 
+def _get_board_gen(board_id: str) -> int:
+    with _board_gen_lock:
+        return _board_gen.get(board_id, 0)
+
+
 def _notify_board(board_id: str) -> None:
+    with _board_gen_lock:
+        _board_gen[board_id] = _board_gen.get(board_id, 0) + 1
     cond = _board_condition(board_id)
     with cond:
         cond.notify_all()
+    with _async_waiters_lock:
+        waiters = list(_async_waiters.get(board_id, ()))
+    for loop, ev in waiters:
+        try:
+            loop.call_soon_threadsafe(ev.set)
+        except RuntimeError:
+            pass
+
+
+def _cc_send_session_lock(node_ip: str, session_name: str) -> threading.Lock:
+    key = (node_ip, session_name)
+    with _cc_send_locks_guard:
+        lk = _cc_send_locks.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _cc_send_locks[key] = lk
+        return lk
 
 
 def _default_probe_session(node_ip: str, session_name: str) -> dict:
@@ -96,6 +141,12 @@ def _valid_kind(kind: str) -> str:
     if not isinstance(kind, str) or not _KIND_RE.fullmatch(kind):
         raise ValueError("invalid kind (lowercase alphanumeric _ - only, max 32)")
     return kind
+
+
+def _valid_short_str(val: str, field: str, max_len: int = 128) -> str:
+    if not isinstance(val, str) or len(val) > max_len:
+        raise ValueError(f"{field} exceeds max length {max_len}")
+    return val
 
 
 def _ensure_schema(conn) -> None:
@@ -181,8 +232,8 @@ def _ensure_board_row(conn, board_id: str, now: float) -> dict:
         return dict(row)
     epoch = uuid.uuid4().hex
     conn.execute(
-        "INSERT INTO boards(board_id, epoch, title, goal_json, head_seq, created_at, updated_at) "
-        "VALUES(?, ?, '', '{}', 0, ?, ?)",
+        "INSERT INTO boards(board_id, epoch, title, goal_json, head_seq, plan_reset_seq, created_at, updated_at) "
+        "VALUES(?, ?, '', '{}', 0, 0, ?, ?)",
         (board_id, epoch, now, now),
     )
     return {
@@ -191,6 +242,7 @@ def _ensure_board_row(conn, board_id: str, now: float) -> dict:
         "title": "",
         "goal_json": "{}",
         "head_seq": 0,
+        "plan_reset_seq": 0,
         "created_at": now,
         "updated_at": now,
     }
@@ -321,21 +373,25 @@ def _upsert_doorbell(
     now: float,
     wake: int,
     mark_handed_off: bool = False,
+    deliver_after: float | None = None,
 ) -> tuple[int, str, str]:
-    """Coalesce at most 1 undelivered doorbell per (board_id, target) in mailbox.messages.
+    """Coalesce at most 1 live undelivered doorbell per (board_id, target) in mailbox.messages.
 
-    Runs inside the caller's SQLite transaction so board_messages + doorbell commit atomically.
-    Returns (message_id, canonical_recipient, body).
+    Predicate matches mailbox._fetch(pending_only=True) so we NEVER coalesce into
+    acknowledged/completed/fetched/expired rows (P1-6). Runs inside caller's SQLite tx.
     """
     canonical = mailbox._resolve(conn, target_mailbox)
     topic_id = f"board:{board_id}"
     expires_at = now + DOORBELL_TTL_S
 
     existing = conn.execute(
-        "SELECT id, body, wake FROM messages "
-        "WHERE recipient=? AND topic_id=? AND kind='board_mention' AND delivered_at IS NULL "
+        "SELECT id, body, wake, deliver_after FROM messages "
+        "WHERE recipient=? AND topic_id=? AND kind='board_mention' "
+        "AND delivered_at IS NULL AND read=0 AND fetched_at IS NULL "
+        "AND acknowledged_at IS NULL AND completed_at IS NULL "
+        "AND (expires_at IS NULL OR expires_at>?) "
         "ORDER BY id DESC LIMIT 1",
-        (canonical, topic_id),
+        (canonical, topic_id, now),
     ).fetchone()
 
     if existing:
@@ -343,14 +399,18 @@ def _upsert_doorbell(
         prev_count = int(m.group(1)) if m else 1
         new_count = prev_count + 1
         eff_wake = max(int(existing["wake"] or 0), int(wake))
+        # Preserve earliest/cleared deliver_after when a new immediate wake arrives.
+        eff_deliver_after = deliver_after if deliver_after is not None else existing["deliver_after"]
+        if deliver_after is None and int(wake) == 1:
+            eff_deliver_after = None
         body = _format_doorbell_body(
             board_id, seq, sender, kind, target_handle, since_seq, text, count=new_count
         )
         delivered_at = now if mark_handed_off else None
         conn.execute(
             "UPDATE messages SET sender=?, body=?, ts=?, reply_to=?, wake=?, read=0, "
-            "created_at=?, expires_at=?, delivered_at=? WHERE id=?",
-            (sender, body, mailbox._now(), seq, eff_wake, now, expires_at, delivered_at, existing["id"]),
+            "created_at=?, expires_at=?, delivered_at=?, deliver_after=? WHERE id=?",
+            (sender, body, mailbox._now(), seq, eff_wake, now, expires_at, delivered_at, eff_deliver_after, existing["id"]),
         )
         msg_id = int(existing["id"])
         if mark_handed_off:
@@ -365,9 +425,9 @@ def _upsert_doorbell(
     delivered_at = now if mark_handed_off else None
     cur = conn.execute(
         "INSERT INTO messages(recipient, sender, body, ts, topic_id, reply_to, kind, "
-        "requires_reply, wake, created_at, delivered_at, expires_at) "
-        "VALUES(?, ?, ?, ?, ?, ?, 'board_mention', 0, ?, ?, ?, ?)",
-        (canonical, sender, body, mailbox._now(), topic_id, seq, int(wake), now, delivered_at, expires_at),
+        "requires_reply, wake, created_at, delivered_at, expires_at, deliver_after) "
+        "VALUES(?, ?, ?, ?, ?, ?, 'board_mention', 0, ?, ?, ?, ?, ?)",
+        (canonical, sender, body, mailbox._now(), topic_id, seq, int(wake), now, delivered_at, expires_at, deliver_after),
     )
     msg_id = int(cur.lastrowid)
     mailbox._event(conn, msg_id, "queued", sender, "board")
@@ -377,6 +437,10 @@ def _upsert_doorbell(
 
 
 def _last_reset_seq(conn, board_id: str, members_by_handle: dict[str, dict]) -> int:
+    """Return latest progress-reset sequence from human/referee posts or set_plan.
+
+    CRITICAL (P0-1): `kind='breaker'` system alerts MUST NOT reset ping-pong depth!
+    """
     reset_handles = set(ALL_ALLOWED_SENDERS)
     for h, m in members_by_handle.items():
         if (m.get("role") or "").lower() in RESET_ROLES:
@@ -384,7 +448,7 @@ def _last_reset_seq(conn, board_id: str, members_by_handle: dict[str, dict]) -> 
     placeholders = ",".join("?" * len(reset_handles))
     row = conn.execute(
         f"SELECT COALESCE(MAX(seq), 0) FROM board_messages "
-        f"WHERE board_id=? AND (kind='breaker' OR sender IN ({placeholders}))",
+        f"WHERE board_id=? AND sender IN ({placeholders})",
         [board_id, *sorted(reset_handles)],
     ).fetchone()
     msg_reset = int(row[0]) if row else 0
@@ -449,19 +513,109 @@ def _extract_run_iter(meta: dict) -> tuple[str, int | None]:
     return run_id, iter_num
 
 
-def _dispatch_cc_send_async(node_ip: str, session_name: str, body: str, target_handle: str) -> None:
+def _recent_breaker_exists(conn, board_id: str, trigger_sender: str, reason_kind: str, now: float) -> bool:
+    rows = conn.execute(
+        "SELECT meta_json FROM board_messages "
+        "WHERE board_id=? AND kind='breaker' AND created_at>=? ORDER BY seq DESC LIMIT 10",
+        (board_id, now - BREAKER_MSG_COOLDOWN_S),
+    ).fetchall()
+    for r in rows:
+        m = _parse_json_obj(r["meta_json"])
+        if m.get("trigger_sender") == trigger_sender and m.get("reason_kind") == reason_kind:
+            return True
+    return False
+
+
+def _rollback_doorbell_handoff(msg_id: int, canonical_mb: str, reason: str) -> None:
+    """Revert optimistic delivered_at=now when async cc_send fails or target became busy (P1-1)."""
+    try:
+        with mailbox._db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE messages SET delivered_at=NULL WHERE id=? AND fetched_at IS NULL AND read=0",
+                (msg_id,),
+            )
+            mailbox._event(conn, msg_id, "cc_send_rollback", canonical_mb, reason[:40])
+        mailbox._notify(canonical_mb)
+    except Exception as exc:
+        _logger.warning("rollback doorbell %s failed: %r", msg_id, exc)
+
+
+def _dispatch_cc_send_async(
+    node_ip: str, session_name: str, body: str, target_handle: str, msg_id: int, canonical_mb: str
+) -> None:
     def _worker():
-        try:
-            res = cc_send_fn(node_ip, session_name, body, wait=False)
-            if isinstance(res, dict) and not res.get("ok"):
-                _logger.warning("board cc_send failed target=%s %s/%s: %s",
-                                target_handle, node_ip, session_name, res.get("error"))
-        except Exception as exc:
-            _logger.warning("board cc_send exception target=%s %s/%s: %r",
-                            target_handle, node_ip, session_name, exc)
+        lk = _cc_send_session_lock(node_ip, session_name)
+        with lk:
+            # Re-verify session is still idle right before typing (prevents TOCTOU mid-turn injection).
+            try:
+                st = probe_session_fn(node_ip, session_name) or {}
+                if st.get("ok") and st.get("tmux") and st.get("claude") and bool(st.get("busy")):
+                    _logger.info("board cc_send deferred (became busy) target=%s %s/%s",
+                                 target_handle, node_ip, session_name)
+                    _rollback_doorbell_handoff(msg_id, canonical_mb, "became_busy")
+                    return
+            except Exception as exc:
+                _logger.warning("board cc_send pre-check error target=%s %s/%s: %r",
+                                target_handle, node_ip, session_name, exc)
+
+            try:
+                res = cc_send_fn(node_ip, session_name, body, wait=False)
+                if isinstance(res, dict) and not res.get("ok"):
+                    _logger.warning("board cc_send failed target=%s %s/%s: %s",
+                                    target_handle, node_ip, session_name, res.get("error"))
+                    _rollback_doorbell_handoff(msg_id, canonical_mb, "cc_send_failed")
+            except Exception as exc:
+                _logger.warning("board cc_send exception target=%s %s/%s: %r",
+                                target_handle, node_ip, session_name, exc)
+                _rollback_doorbell_handoff(msg_id, canonical_mb, "cc_send_exc")
 
     t = threading.Thread(target=_worker, name=f"board-cc-send-{target_handle}", daemon=True)
     t.start()
+
+
+def _probe_targets_concurrent(candidates: list[tuple[str, str, str]]) -> dict[str, dict]:
+    """Run Phase A live session probes concurrently with a bounded timeout (P1-1)."""
+    if not candidates:
+        return {}
+    if len(candidates) == 1:
+        h, ip, sess = candidates[0]
+        try:
+            return {h: probe_session_fn(ip, sess) or {}}
+        except Exception as exc:
+            return {h: {"ok": False, "error": repr(exc)}}
+
+    out: dict[str, dict] = {}
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(candidates)))
+    try:
+        futs = {pool.submit(probe_session_fn, ip, sess): h for h, ip, sess in candidates}
+        done, not_done = concurrent.futures.wait(futs.keys(), timeout=PHASE_A_PROBE_TIMEOUT_S)
+        for fut in done:
+            h = futs[fut]
+            try:
+                out[h] = fut.result() or {}
+            except Exception as exc:
+                out[h] = {"ok": False, "error": repr(exc)}
+        for fut in not_done:
+            h = futs[fut]
+            out[h] = {"ok": False, "error": "probe_timeout"}
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return out
+
+
+def _resolve_pi_mailbox(conn, members_by_handle: dict[str, dict]) -> tuple[str | None, int]:
+    pi_member = members_by_handle.get("pi")
+    pi_mb = (pi_member["mailbox_name"] if pi_member and pi_member["mailbox_name"] else "pi")
+    pi_since = int(pi_member["last_read_seq"]) if pi_member else 0
+    try:
+        canon = mailbox._resolve(conn, pi_mb)
+    except ValueError:
+        return None, 0
+    pi_agent = conn.execute("SELECT 1 FROM agents WHERE name=?", (canon,)).fetchone()
+    if pi_member or pi_agent:
+        return canon, pi_since
+    return None, 0
 
 
 def board_roster(
@@ -490,6 +644,26 @@ def board_roster(
         _valid_handle(sender, "sender")
     if mailbox_name:
         mailbox._valid_name(mailbox_name)
+    if role:
+        role = role.strip().lower()
+        if not _KIND_RE.fullmatch(role):
+            raise ValueError("invalid role")
+    if state:
+        state = state.strip().lower()
+        if not _STATE_RE.fullmatch(state):
+            raise ValueError("invalid state")
+    if node_ip:
+        _valid_short_str(node_ip, "node_ip", 64)
+    if session_name:
+        _valid_short_str(session_name, "session_name", 128)
+    if engine:
+        _valid_short_str(engine, "engine", 64)
+    if model:
+        _valid_short_str(model, "model", 128)
+    if conv_id:
+        _valid_short_str(conv_id, "conv_id", 128)
+    if title is not None:
+        _valid_short_str(str(title), "title", 256)
     if goal is not None and not isinstance(goal, dict):
         raise ValueError("goal must be a JSON object")
 
@@ -521,12 +695,20 @@ def board_roster(
 
         conn.execute("BEGIN IMMEDIATE")
         b = _ensure_board_row(conn, board_id, now)
+        members_map = {m["handle"]: m for m in _list_members(conn, board_id)}
+
         if action == "set_plan":
+            # P1-4: authorize set_plan (only brain/referee/director/pi or control-plane default).
+            eff_sender = sender or "brain"
+            sender_m = members_map.get(eff_sender)
+            sender_role = (sender_m["role"].lower() if sender_m else eff_sender.lower())
+            if eff_sender not in PLAN_ALLOWED_ROLES and sender_role not in PLAN_ALLOWED_ROLES:
+                raise ValueError(f"sender {eff_sender!r} (role={sender_role!r}) is not authorized for set_plan")
+
             new_title = b["title"] if title is None else str(title)
             if title is None and isinstance(goal, dict) and isinstance(goal.get("title"), str) and goal.get("title"):
-                new_title = str(goal["title"])
+                new_title = str(goal["title"])[:256]
             new_goal_json = b["goal_json"] if goal is None else json.dumps(goal, ensure_ascii=False)
-            # Reset pair ping-pong depth up to current head_seq (same checkpoint semantics as referee/human).
             conn.execute(
                 "UPDATE boards SET title=?, goal_json=?, plan_reset_seq=MAX(plan_reset_seq, head_seq), "
                 "updated_at=? WHERE board_id=?",
@@ -534,6 +716,17 @@ def board_roster(
             )
             notify_board_after = True
         else:
+            # P1-4: prevent non-privileged handles from self-escalating into pi/director/referee/human roles.
+            if handle and role in RESET_ROLES:
+                sender_priv = (sender in HUMAN_SENDERS) or (
+                    sender in members_map and (members_map[sender].get("role") or "").lower() in HUMAN_ROLES
+                )
+                handle_matches_priv = (handle in ALL_ALLOWED_SENDERS and role == handle) or (
+                    handle in HUMAN_SENDERS and role in HUMAN_ROLES
+                )
+                if not handle_matches_priv and not sender_priv:
+                    raise ValueError(f"cannot assign privileged role {role!r} to handle {handle!r} without pi/director authorization")
+
             new_title = b["title"] if title is None else str(title)
             new_goal_json = b["goal_json"] if goal is None else json.dumps(goal, ensure_ascii=False)
             conn.execute(
@@ -643,6 +836,50 @@ def _advance_member_read(conn, board_id: str, me: str, max_seq: int, now: float)
         pass
 
 
+def _board_wait_check_once(
+    board_id: str, me: str, since_seq: int, mentions_only: bool, exp_epoch: str
+) -> tuple[bool, bool, str, int, list[dict]]:
+    """Single non-blocking DB scan for board_wait; paginates past >200 non-matching messages (P0-5)."""
+    with mailbox._db() as conn:
+        _ensure_schema(conn)
+        brow = conn.execute("SELECT * FROM boards WHERE board_id=?", (board_id,)).fetchone()
+        if not brow:
+            return False, False, "", 0, []
+        cur_epoch = brow["epoch"]
+        head_seq = int(brow["head_seq"])
+        epoch_changed = bool(exp_epoch and cur_epoch != exp_epoch)
+        eff_since = 0 if epoch_changed else since_seq
+        if head_seq <= eff_since and not epoch_changed:
+            return False, False, cur_epoch, head_seq, []
+
+        matched: list[dict] = []
+        scan_seq = eff_since
+        while scan_seq < head_seq and len(matched) < 200:
+            mrows = conn.execute(
+                "SELECT * FROM board_messages WHERE board_id=? AND seq>? ORDER BY seq ASC LIMIT 200",
+                (board_id, scan_seq),
+            ).fetchall()
+            if not mrows:
+                break
+            batch = [_row_to_message(r) for r in mrows]
+            matched.extend(_match_wait_messages(batch, me, mentions_only))
+            scan_seq = int(mrows[-1]["seq"])
+            if len(mrows) < 200:
+                break
+        if len(matched) > 200:
+            matched = matched[:200]
+
+        if not matched and not epoch_changed:
+            return False, False, cur_epoch, head_seq, []
+
+        max_ret = max((m["seq"] for m in matched), default=0)
+        if max_ret > 0:
+            now = time.time()
+            conn.execute("BEGIN IMMEDIATE")
+            _advance_member_read(conn, board_id, me, max_ret, now)
+        return True, epoch_changed, cur_epoch, head_seq, matched
+
+
 def board_wait(
     board_id: str,
     me: str,
@@ -651,7 +888,10 @@ def board_wait(
     timeout_s: int = 60,
     expected_epoch: str | None = None,
 ) -> dict:
-    """Zero-CPU Condition-backed blocking wait for new board messages matching `me`."""
+    """Synchronous zero-CPU Condition-backed wait for direct Python callers.
+
+    P0-4: NEVER holds `cond` across SQLite I/O; uses monotonic generation counter to prevent lost wakeups.
+    """
     _valid_board_id(board_id)
     _valid_handle(me, "me")
     since_seq = max(0, int(since_seq or 0))
@@ -662,38 +902,66 @@ def board_wait(
     deadline = time.monotonic() + timeout_s
     cond = _board_condition(board_id)
 
-    def _check_once():
-        with mailbox._db() as conn:
-            _ensure_schema(conn)
-            brow = conn.execute("SELECT * FROM boards WHERE board_id=?", (board_id,)).fetchone()
-            if not brow:
-                return False, False, "", 0, []
-            cur_epoch = brow["epoch"]
-            head_seq = int(brow["head_seq"])
-            epoch_changed = bool(exp_epoch and cur_epoch != exp_epoch)
-            eff_since = 0 if epoch_changed else since_seq
-            if head_seq <= eff_since and not epoch_changed:
-                return False, False, cur_epoch, head_seq, []
+    while True:
+        gen_before = _get_board_gen(board_id)
+        woken, epoch_changed, cur_epoch, head_seq, matched = _board_wait_check_once(
+            board_id, me, since_seq, mentions_only, exp_epoch
+        )
+        if woken:
+            return {
+                "ok": True,
+                "woken": True,
+                "epoch_changed": epoch_changed,
+                "board_id": board_id,
+                "epoch": cur_epoch,
+                "head_seq": head_seq,
+                "messages": matched,
+            }
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {
+                "ok": True,
+                "woken": False,
+                "epoch_changed": False,
+                "board_id": board_id,
+                "epoch": cur_epoch,
+                "head_seq": head_seq,
+                "messages": [],
+            }
+        with cond:
+            if _get_board_gen(board_id) == gen_before:
+                cond.wait(min(5.0, remaining))
 
-            mrows = conn.execute(
-                "SELECT * FROM board_messages WHERE board_id=? AND seq>? ORDER BY seq ASC LIMIT 200",
-                (board_id, eff_since),
-            ).fetchall()
-            all_msgs = [_row_to_message(r) for r in mrows]
-            matched = _match_wait_messages(all_msgs, me, mentions_only)
-            if not matched and not epoch_changed:
-                return False, False, cur_epoch, head_seq, []
 
-            max_ret = max((m["seq"] for m in matched), default=0)
-            if max_ret > 0:
-                now = time.time()
-                conn.execute("BEGIN IMMEDIATE")
-                _advance_member_read(conn, board_id, me, max_ret, now)
-            return True, epoch_changed, cur_epoch, head_seq, matched
+async def board_wait_async(
+    board_id: str,
+    me: str,
+    since_seq: int = 0,
+    mentions_only: bool = True,
+    timeout_s: int = 60,
+    expected_epoch: str | None = None,
+) -> dict:
+    """Async-native zero-thread-pinning board wait for HTTP & MCP handlers (P0-4)."""
+    _valid_board_id(board_id)
+    _valid_handle(me, "me")
+    since_seq = max(0, int(since_seq or 0))
+    timeout_s = max(1, min(MAX_BOARD_WAIT_S, int(timeout_s if timeout_s is not None else MAX_BOARD_WAIT_S)))
+    mentions_only = bool(mentions_only)
+    exp_epoch = str(expected_epoch).strip() if expected_epoch else ""
 
-    with cond:
+    deadline = time.monotonic() + timeout_s
+    loop = asyncio.get_running_loop()
+    ev = asyncio.Event()
+    entry = (loop, ev)
+    with _async_waiters_lock:
+        _async_waiters.setdefault(board_id, set()).add(entry)
+    try:
         while True:
-            woken, epoch_changed, cur_epoch, head_seq, matched = _check_once()
+            ev.clear()
+            gen_before = _get_board_gen(board_id)
+            woken, epoch_changed, cur_epoch, head_seq, matched = await asyncio.to_thread(
+                _board_wait_check_once, board_id, me, since_seq, mentions_only, exp_epoch
+            )
             if woken:
                 return {
                     "ok": True,
@@ -715,13 +983,26 @@ def board_wait(
                     "head_seq": head_seq,
                     "messages": [],
                 }
-            cond.wait(min(5.0, remaining))
+            if _get_board_gen(board_id) != gen_before:
+                continue
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=min(5.0, remaining))
+            except asyncio.TimeoutError:
+                pass
+    finally:
+        with _async_waiters_lock:
+            s = _async_waiters.get(board_id)
+            if s is not None:
+                s.discard(entry)
+                if not s:
+                    _async_waiters.pop(board_id, None)
 
 
 def board_member_state(
     state: str,
     mailbox_name: str = "",
     session_name: str = "",
+    node_ip: str = "",
     board_id: str = "",
     reason: str = "",
     escalate_text: str = "",
@@ -729,11 +1010,11 @@ def board_member_state(
 ) -> dict:
     """Batch-update a member's state across active boards (used by cc_agent Notification/recovery hooks).
 
-    When transitioning into `blocked_on_human`, pauses non-human wakes (via Rule f) and appends
-    a `kind='escalate'` alert mentioning `@pi` on each affected board.
+    P1-5: Avoids cross-node session_name collisions by preferring mailbox_name match, and scoping
+    session_name matching to node_ip when node_ip is provided.
     """
     state = str(state or "").strip().lower()
-    if not state or not re.fullmatch(r"[a-z0-9_-]{1,32}", state):
+    if not state or not _STATE_RE.fullmatch(state):
         raise ValueError("invalid member state")
     if board_id:
         _valid_board_id(board_id)
@@ -763,8 +1044,15 @@ def board_member_state(
             where_parts.append("mailbox_name IN (" + ",".join("?" * len(cand_mailboxes)) + ")")
             args.extend(cand_mailboxes)
         if session_name:
-            where_parts.append("session_name=?")
-            args.append(session_name)
+            if node_ip:
+                where_parts.append("(session_name=? AND node_ip=?)")
+                args.extend([session_name, node_ip])
+            elif not cand_mailboxes:
+                where_parts.append("session_name=?")
+                args.append(session_name)
+
+        if not where_parts:
+            return {"ok": True, "updated": []}
 
         sql = "SELECT * FROM board_members WHERE (" + " OR ".join(where_parts) + ")"
         if board_id:
@@ -791,7 +1079,7 @@ def board_member_state(
             )
             escalate_seq = None
 
-            if state == "blocked_on_human" and prev_state != "blocked_on_human":
+            if state == "blocked_on_human" and prev_state != "blocked_on_human" and handle != "pi":
                 b = _ensure_board_row(conn, bid, now)
                 escalate_seq = int(b["head_seq"]) + 1
                 msg_text = escalate_text or (
@@ -817,13 +1105,10 @@ def board_member_state(
                     ),
                 )
                 members_by_handle = {m["handle"]: m for m in _list_members(conn, bid)}
-                pi_member = members_by_handle.get("pi")
-                pi_mb = (pi_member["mailbox_name"] if pi_member and pi_member["mailbox_name"] else "pi")
-                pi_since = int(pi_member["last_read_seq"]) if pi_member else 0
-                pi_agent = conn.execute("SELECT 1 FROM agents WHERE name=?", (pi_mb,)).fetchone()
-                if pi_member or pi_agent:
-                    _, pi_canon, _ = _upsert_doorbell(
-                        conn, bid, escalate_seq, handle, "escalate", "pi", pi_mb,
+                pi_canon, pi_since = _resolve_pi_mailbox(conn, members_by_handle)
+                if pi_canon:
+                    _upsert_doorbell(
+                        conn, bid, escalate_seq, handle, "escalate", "pi", pi_canon,
                         pi_since, msg_text, now, wake=1, mark_handed_off=False,
                     )
                     notify_mailboxes.append(pi_canon)
@@ -849,7 +1134,11 @@ def board_read(
     seqs: list[int] | None = None,
     me: str | None = None,
 ) -> dict:
-    """Read board messages by cursor (`since_seq`) or explicit `seqs`, optionally advancing `me`'s `last_read_seq`."""
+    """Read board messages by cursor (`since_seq`) or explicit `seqs`.
+
+    Advances `board_members.last_read_seq` ONLY on sequential cursor reads (`seqs is None`)
+    so inspecting an explicit seq never skips unread gaps (P2).
+    """
     _valid_board_id(board_id)
     since_seq = max(0, int(since_seq or 0))
     limit = max(1, min(500, int(limit or 50)))
@@ -896,31 +1185,10 @@ def board_read(
         messages = [_row_to_message(r) for r in mrows]
         max_ret_seq = max((m["seq"] for m in messages), default=0)
 
-        if me and max_ret_seq > 0:
+        if me and max_ret_seq > 0 and seqs is None:
             now = time.time()
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
-                "UPDATE board_members SET last_read_seq=MAX(last_read_seq, ?), updated_at=? "
-                "WHERE board_id=? AND handle=?",
-                (max_ret_seq, now, board_id, me),
-            )
-            # Mark any corresponding doorbell up to max_ret_seq as fetched so stale bells clear cleanly.
-            mrow = conn.execute(
-                "SELECT mailbox_name FROM board_members WHERE board_id=? AND handle=?",
-                (board_id, me),
-            ).fetchone()
-            mb_target = (mrow["mailbox_name"] if mrow and mrow["mailbox_name"] else me)
-            try:
-                canonical = mailbox._resolve(conn, mb_target)
-                conn.execute(
-                    "UPDATE messages SET read=1, fetched_at=COALESCE(fetched_at, ?), "
-                    "delivered_at=COALESCE(delivered_at, ?) "
-                    "WHERE recipient=? AND topic_id=? AND kind='board_mention' "
-                    "AND COALESCE(reply_to, 0)<=? AND fetched_at IS NULL",
-                    (now, now, canonical, f"board:{board_id}", max_ret_seq),
-                )
-            except ValueError:
-                pass
+            _advance_member_read(conn, board_id, me, max_ret_seq, now)
 
         members = _list_members(conn, board_id)
 
@@ -969,10 +1237,36 @@ def board_post(
             raise ValueError("reply_to must be >= 1")
 
     raw_mentions = _extract_mentions(sender, text, mentions)
+    mentions_json = json.dumps(raw_mentions, ensure_ascii=False)
     run_id, iter_num = _extract_run_iter(meta)
 
+    # Fast-path idempotency check BEFORE Phase A remote probes (P2).
+    if idempotency_key is not None:
+        with mailbox._db() as rconn:
+            _ensure_schema(rconn)
+            dup = rconn.execute(
+                "SELECT seq, kind, text, mentions_json FROM board_messages "
+                "WHERE board_id=? AND sender=? AND idempotency_key=?",
+                (board_id, sender, idempotency_key),
+            ).fetchone()
+            if dup:
+                if (dup["kind"], dup["text"], dup["mentions_json"]) != (kind, text, mentions_json):
+                    raise ValueError("idempotency_key reused with different message payload")
+                brow = rconn.execute("SELECT epoch FROM boards WHERE board_id=?", (board_id,)).fetchone()
+                return {
+                    "ok": True,
+                    "board_id": board_id,
+                    "epoch": brow["epoch"] if brow else "",
+                    "seq": int(dup["seq"]),
+                    "deduped": True,
+                    "wake_targets": [],
+                    "wake_modes": {},
+                    "breaker_tripped": False,
+                    "breaker_reason": "",
+                }
+
     # Phase A (outside write lock): read roster + watcher status and probe live tmux busy/idle
-    # for candidate targets that have (node_ip, session_name) and NO active watcher.
+    # concurrently with bounded timeout for candidate targets lacking an active watcher.
     probed_status: dict[str, dict] = {}
     if kind in WAKE_KINDS and raw_mentions:
         probe_candidates: list[tuple[str, str, str]] = []
@@ -1001,19 +1295,16 @@ def board_post(
                 if m["node_ip"] and m["session_name"]:
                     probe_candidates.append((h, m["node_ip"], m["session_name"]))
 
-        for h, node_ip, sess in probe_candidates:
-            try:
-                probed_status[h] = probe_session_fn(node_ip, sess) or {}
-            except Exception as exc:
-                probed_status[h] = {"ok": False, "error": repr(exc)}
+        probed_status = _probe_targets_concurrent(probe_candidates)
 
     # Phase B (single atomic BEGIN IMMEDIATE transaction): head_seq++ + board_messages + doorbells + wakes.
     notify_mailboxes: list[str] = []
-    cc_send_jobs: list[tuple[str, str, str, str]] = []
+    cc_send_jobs: list[tuple[str, str, str, str, int, str]] = []
     wake_targets: list[str] = []
     wake_modes: dict[str, str] = {}
     breaker_tripped = False
     breaker_reason = ""
+    breaker_reason_kind = ""
 
     now = time.time()
     with mailbox._db() as conn:
@@ -1022,13 +1313,16 @@ def board_post(
         b = _ensure_board_row(conn, board_id, now)
         epoch = b["epoch"]
 
-        # Idempotent retry check before incrementing head_seq.
+        # Re-check idempotency inside write lock in case of concurrent duplicate post.
         if idempotency_key is not None:
             dup = conn.execute(
-                "SELECT seq FROM board_messages WHERE board_id=? AND sender=? AND idempotency_key=?",
+                "SELECT seq, kind, text, mentions_json FROM board_messages "
+                "WHERE board_id=? AND sender=? AND idempotency_key=?",
                 (board_id, sender, idempotency_key),
             ).fetchone()
             if dup:
+                if (dup["kind"], dup["text"], dup["mentions_json"]) != (kind, text, mentions_json):
+                    raise ValueError("idempotency_key reused with different message payload")
                 return {
                     "ok": True,
                     "board_id": board_id,
@@ -1066,7 +1360,7 @@ def board_post(
                 sender,
                 kind,
                 text,
-                json.dumps(raw_mentions, ensure_ascii=False),
+                mentions_json,
                 reply_to,
                 json.dumps(meta, ensure_ascii=False),
                 idempotency_key,
@@ -1101,23 +1395,27 @@ def board_post(
                 wake_modes[t] = f"skipped:kind_{kind}"
             resolved_targets = []
 
-        # Evaluate global/sender/pair/run-iter circuit breakers for non-human senders.
+        # Evaluate deterministic circuit breakers for non-human senders (accounting for fan-out, P1-3).
         if resolved_targets and not is_human:
-            # Rule (c): per non-human sender rate limits (6/10m, 30/1h).
+            fanout = len(resolved_targets)
+            # Rule (c): per non-human sender rate limits (<= 6/10m, <= 30/1h).
             cnt_10m, cnt_1h = _sender_wake_counts(conn, board_id, sender, now)
-            if cnt_10m >= SENDER_RATE_10M:
+            if cnt_10m + fanout > SENDER_RATE_10M:
                 breaker_tripped = True
-                breaker_reason = f"sender_rate_10m>{SENDER_RATE_10M} ({sender}: {cnt_10m} wakes in 10m)"
-            elif cnt_1h >= SENDER_RATE_1H:
+                breaker_reason_kind = "sender_rate_10m"
+                breaker_reason = f"sender_rate_10m>{SENDER_RATE_10M} ({sender}: {cnt_10m}+{fanout} wakes in 10m)"
+            elif cnt_1h + fanout > SENDER_RATE_1H:
                 breaker_tripped = True
-                breaker_reason = f"sender_rate_1h>{SENDER_RATE_1H} ({sender}: {cnt_1h} wakes in 1h)"
+                breaker_reason_kind = "sender_rate_1h"
+                breaker_reason = f"sender_rate_1h>{SENDER_RATE_1H} ({sender}: {cnt_1h}+{fanout} wakes in 1h)"
 
             # Rule (e): per (run_id, iter_num) agent wake cap <= 40.
             if not breaker_tripped and run_id and iter_num is not None:
                 run_cnt = _run_iter_wake_count(conn, board_id, run_id, iter_num)
-                if run_cnt >= RUN_ITER_WAKE_MAX:
+                if run_cnt + fanout > RUN_ITER_WAKE_MAX:
                     breaker_tripped = True
-                    breaker_reason = f"run_iter_wake_cap>{RUN_ITER_WAKE_MAX} ({run_id}#{iter_num}: {run_cnt})"
+                    breaker_reason_kind = "run_iter_wake_cap"
+                    breaker_reason = f"run_iter_wake_cap>{RUN_ITER_WAKE_MAX} ({run_id}#{iter_num}: {run_cnt}+{fanout})"
 
             # Rule (b): pair ping-pong depth <= 4 between two non-human/non-referee agents.
             if not breaker_tripped and not is_human_or_referee:
@@ -1131,47 +1429,50 @@ def board_post(
                     hops = _pair_ping_pong_hops(conn, board_id, sender, t, reset_seq)
                     if hops >= PAIR_PING_PONG_MAX:
                         breaker_tripped = True
+                        breaker_reason_kind = "pair_ping_pong_depth"
                         breaker_reason = f"pair_ping_pong_depth>{PAIR_PING_PONG_MAX} ({sender}<->{t}: {hops} hops)"
                         break
 
         if breaker_tripped:
             for t in resolved_targets:
                 wake_modes[t] = "skipped:breaker"
-            # Append a `kind="breaker"` system message + @pi alert inside the same transaction.
-            breaker_seq = seq + 1
-            breaker_text = (
-                f"[BREAKER] {breaker_reason}; triggered by {sender} at #{seq}. "
-                f"@pi 请介入处理。"
-            )
-            conn.execute(
-                "UPDATE boards SET head_seq=?, updated_at=? WHERE board_id=?",
-                (breaker_seq, now, board_id),
-            )
-            conn.execute(
-                "INSERT INTO board_messages("
-                "board_id, seq, sender, kind, text, mentions_json, reply_to, meta_json, created_at"
-                ") VALUES(?, ?, 'system', 'breaker', ?, ?, ?, ?, ?)",
-                (
-                    board_id,
-                    breaker_seq,
-                    breaker_text,
-                    json.dumps(["pi"]),
-                    seq,
-                    json.dumps({"reason": breaker_reason, "trigger_sender": sender, "trigger_seq": seq}, ensure_ascii=False),
-                    now,
-                ),
-            )
-            # Alert `pi` mailbox if registered in roster or mailbox.agents.
-            pi_member = members_by_handle.get("pi")
-            pi_mb = (pi_member["mailbox_name"] if pi_member and pi_member["mailbox_name"] else "pi")
-            pi_since = int(pi_member["last_read_seq"]) if pi_member else 0
-            pi_agent = conn.execute("SELECT 1 FROM agents WHERE name=?", (pi_mb,)).fetchone()
-            if pi_member or pi_agent:
-                _, pi_canon, _ = _upsert_doorbell(
-                    conn, board_id, breaker_seq, "system", "breaker", "pi", pi_mb,
-                    pi_since, breaker_text, now, wake=1, mark_handed_off=False,
+            # Debounce duplicate [BREAKER] system messages per (board, sender, reason_kind) (P1-3).
+            if not _recent_breaker_exists(conn, board_id, sender, breaker_reason_kind, now):
+                breaker_seq = seq + 1
+                breaker_text = (
+                    f"[BREAKER] {breaker_reason}; triggered by {sender} at #{seq}. "
+                    f"@pi 请介入处理。"
                 )
-                notify_mailboxes.append(pi_canon)
+                conn.execute(
+                    "UPDATE boards SET head_seq=?, updated_at=? WHERE board_id=?",
+                    (breaker_seq, now, board_id),
+                )
+                conn.execute(
+                    "INSERT INTO board_messages("
+                    "board_id, seq, sender, kind, text, mentions_json, reply_to, meta_json, created_at"
+                    ") VALUES(?, ?, 'system', 'breaker', ?, ?, ?, ?, ?)",
+                    (
+                        board_id,
+                        breaker_seq,
+                        breaker_text,
+                        json.dumps(["pi"]),
+                        seq,
+                        json.dumps({
+                            "reason": breaker_reason,
+                            "reason_kind": breaker_reason_kind,
+                            "trigger_sender": sender,
+                            "trigger_seq": seq,
+                        }, ensure_ascii=False),
+                        now,
+                    ),
+                )
+                pi_canon, pi_since = _resolve_pi_mailbox(conn, members_by_handle)
+                if pi_canon:
+                    _upsert_doorbell(
+                        conn, board_id, breaker_seq, "system", "breaker", "pi", pi_canon,
+                        pi_since, breaker_text, now, wake=1, mark_handed_off=False,
+                    )
+                    notify_mailboxes.append(pi_canon)
         else:
             # Dispatch each target through rules (f), (d), and the 3-state wake router.
             for t in resolved_targets:
@@ -1190,7 +1491,8 @@ def board_post(
                     wake_modes[t] = f"skipped:state_{t_state}"
                     continue
 
-                # Rule (d): per-target min ring interval >= 30s -> coalesce doorbell, skip re-ring.
+                # Rule (d): per-target min ring interval >= 30s -> coalesce doorbell with deliver_after
+                # so 5s watcher polls cannot bypass the 30s interval (P1-2).
                 if not is_human_or_referee:
                     last_ring = _last_target_ring(conn, board_id, t)
                     if last_ring and (now - float(last_ring["created_at"])) < MIN_RING_INTERVAL_S:
@@ -1199,6 +1501,7 @@ def board_post(
                             _upsert_doorbell(
                                 conn, board_id, seq, sender, kind, t, t_mailbox,
                                 t_since, text, now, wake=1, mark_handed_off=False,
+                                deliver_after=float(last_ring["created_at"]) + MIN_RING_INTERVAL_S,
                             )
                             wake_modes[t] = "skipped:min_interval_30s"
                             continue
@@ -1239,14 +1542,15 @@ def board_post(
                     )
                 elif online and not bool(st.get("busy")) and m and m["node_ip"] and m["session_name"]:
                     # State (3): Online + Idle + NO watcher (e.g., idle Antigravity / watcherless Claude)
-                    # -> coalesce doorbell, mark handed_off (`delivered_at=now`), and async cc_send after COMMIT.
-                    _, _, doorbell_body = _upsert_doorbell(
+                    # -> coalesce doorbell, mark handed_off (`delivered_at=now`), and async cc_send after COMMIT
+                    # (rolling back delivered_at=NULL if cc_send fails or session became busy, P1-1).
+                    msg_id, canon, doorbell_body = _upsert_doorbell(
                         conn, board_id, seq, sender, kind, t, t_mailbox,
                         t_since, text, now, wake=1, mark_handed_off=True,
                     )
                     wake_modes[t] = "cc_send"
                     wake_targets.append(t)
-                    cc_send_jobs.append((m["node_ip"], m["session_name"], doorbell_body, t))
+                    cc_send_jobs.append((m["node_ip"], m["session_name"], doorbell_body, t, msg_id, canon))
                     conn.execute(
                         "INSERT INTO board_wakes(board_id, seq, sender, sender_role, target, mode, run_id, iter_num, created_at) "
                         "VALUES(?, ?, ?, ?, ?, 'cc_send', ?, ?, ?)",
@@ -1264,8 +1568,8 @@ def board_post(
     _notify_board(board_id)
     for mb_name in dict.fromkeys(notify_mailboxes):
         mailbox._notify(mb_name)
-    for node_ip, session_name, doorbell_body, target_handle in cc_send_jobs:
-        _dispatch_cc_send_async(node_ip, session_name, doorbell_body, target_handle)
+    for node_ip, session_name, doorbell_body, target_handle, msg_id, canon in cc_send_jobs:
+        _dispatch_cc_send_async(node_ip, session_name, doorbell_body, target_handle, msg_id, canon)
 
     return {
         "ok": True,

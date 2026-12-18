@@ -202,8 +202,8 @@ def build_mcp() -> "MCPServer":
     mcp.add_tool(board.board_read, name="board_read",
                  description="Read collaboration board messages by cursor (since_seq) or explicit seqs; "
                              "when `me` is provided, atomically advances board_members.last_read_seq.")
-    mcp.add_tool(board.board_wait, name="board_wait",
-                 description="Zero-CPU Condition-backed blocking wait (timeout_s<=60) for new collaboration board "
+    mcp.add_tool(board.board_wait_async, name="board_wait",
+                 description="Async-native zero-thread-pinning blocking wait (timeout_s<=60) for new collaboration board "
                              "messages mentioning `me` (or all/eval_result/breaker/done). Supports expected_epoch "
                              "reset detection and atomically advances last_read_seq.")
     mcp.add_tool(board.board_roster, name="board_roster",
@@ -268,6 +268,22 @@ async def _http_board_read(request: Request) -> JSONResponse:
         return _json_error(500, f"{type(exc).__name__}: {exc}")
 
 
+def _parse_bool(val, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("1", "true", "yes", "on"):
+            return True
+        if s in ("0", "false", "no", "off", ""):
+            return False
+    return bool(val)
+
+
 async def _http_board_wait(request: Request) -> JSONResponse:
     board_id = request.path_params["board_id"]
     q = request.query_params
@@ -276,12 +292,10 @@ async def _http_board_wait(request: Request) -> JSONResponse:
         if not me:
             return _json_error(400, "me query parameter is required")
         since_seq = int(q.get("since_seq", "0") or "0")
-        raw_mo = (q.get("mentions_only", "1") or "1").strip().lower()
-        mentions_only = raw_mo not in ("0", "false", "no")
+        mentions_only = _parse_bool(q.get("mentions_only", "1"), default=True)
         timeout_s = int(q.get("timeout_s", "30") or "30")
         expected_epoch = q.get("expected_epoch") or None
-        res = await asyncio.to_thread(
-            board.board_wait,
+        res = await board.board_wait_async(
             board_id=board_id,
             me=me,
             since_seq=since_seq,
@@ -310,10 +324,11 @@ async def _http_board_member_state(request: Request) -> JSONResponse:
             state=payload.get("state", ""),
             mailbox_name=payload.get("mailbox_name", ""),
             session_name=payload.get("session_name", ""),
+            node_ip=payload.get("node_ip", ""),
             board_id=payload.get("board_id", ""),
             reason=payload.get("reason", ""),
             escalate_text=payload.get("escalate_text", ""),
-            only_if_blocked=bool(payload.get("only_if_blocked", False)),
+            only_if_blocked=_parse_bool(payload.get("only_if_blocked", False), default=False),
         )
         return JSONResponse(res, status_code=200)
     except ValueError as exc:

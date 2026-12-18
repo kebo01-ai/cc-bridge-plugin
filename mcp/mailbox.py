@@ -77,7 +77,7 @@ def _connect():
                              'requires_reply': 'INTEGER', 'wake': 'INTEGER NOT NULL DEFAULT 1',
                              'idempotency_key': 'TEXT', 'created_at': 'REAL', 'delivered_at': 'REAL',
                              'fetched_at': 'REAL', 'acknowledged_at': 'REAL', 'completed_at': 'REAL',
-                             'expires_at': 'REAL'},
+                             'expires_at': 'REAL', 'deliver_after': 'REAL'},
             }
             for table, fields in columns.items():
                 present = {r[1] for r in conn.execute('PRAGMA table_info(' + table + ')')}
@@ -361,8 +361,11 @@ def _fetch(me, since_id, conn=None, mark_read=True, pending_only=False, auto_onl
         q = 'SELECT * FROM messages WHERE recipient IN (' + ','.join('?' * len(addresses)) + ')'
         args = list(addresses)
         if pending_only:
-            q += ' AND delivered_at IS NULL AND read=0 AND acknowledged_at IS NULL AND completed_at IS NULL AND (expires_at IS NULL OR expires_at>?)'
-            args.append(time.time())
+            now_ts = time.time()
+            q += (' AND delivered_at IS NULL AND read=0 AND acknowledged_at IS NULL AND completed_at IS NULL '
+                  'AND (expires_at IS NULL OR expires_at>?) '
+                  'AND (deliver_after IS NULL OR deliver_after<=?)')
+            args.extend([now_ts, now_ts])
         else:
             q += ' AND id>?'; args.append(since_id)
         if auto_only:
